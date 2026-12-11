@@ -1,0 +1,514 @@
+use super::{App, Focus};
+use crate::buffer::TextBuffer;
+use crate::search::{find_in_buffer, grep_project};
+use crate::services::session::remove_recovery;
+use crate::services::terminal::EmbeddedTerminal;
+use crate::syntax::edit_helpers::{auto_indent_newline, toggle_line_comments};
+use crate::syntax::LanguageId;
+use crate::ui::palette::{OverlayMode, PaletteItem, PaletteState};
+use crate::ui::splits::SplitDir;
+use crate::wrap::{byte_col_to_visual_col, visual_col_to_byte_col};
+use std::path::PathBuf;
+
+impl App {
+    pub fn open_file_path(&mut self, path: PathBuf) -> std::io::Result<usize> {
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        if let Some(existing) = self
+            .buffers
+            .iter()
+            .find(|b| b.path.as_ref() == Some(&canonical))
+        {
+            let id = existing.id;
+            if let Some(p) = self.splits.find_pane_mut(self.active_pane) {
+                p.buffer_id = id;
+            }
+            return Ok(id);
+        }
+
+        let id = self.alloc_buffer_id();
+        let threshold = self.config.large_file_threshold_bytes();
+        let mut buf = if canonical.exists() {
+            TextBuffer::open_file(id, canonical.clone(), threshold)?
+        } else {
+            let mut b = TextBuffer::empty(id);
+            b.path = Some(canonical.clone());
+            b
+        };
+
+        // Notify LSP didOpen for non-large files
+        if !buf.is_large_file {
+            if let Some(lang) = LanguageId::from_path(&canonical) {
+                let text = buf.full_text();
+                self.lsp.did_open(lang.lsp_id(), &canonical, &text);
+            }
+        }
+
+        self.buffers.push(buf);
+        if let Some(p) = self.splits.find_pane_mut(self.active_pane) {
+            p.buffer_id = id;
+            p.scroll_line = 0;
+            p.scroll_col = 0;
+        }
+        self.refresh_git_gutter(id);
+        self.status_message = Some(format!("Opened {}", canonical.display()));
+        Ok(id)
+    }
+
+    pub fn new_untitled_buffer(&mut self) {
+        let id = self.alloc_buffer_id();
+        self.buffers.push(TextBuffer::empty(id));
+        if let Some(p) = self.splits.find_pane_mut(self.active_pane) {
+            p.buffer_id = id;
+            p.scroll_line = 0;
+            p.scroll_col = 0;
+        }
+    }
+
+    pub fn save_active_buffer(&mut self) {
+        let bid = self.active_buffer_id();
+        let Some(idx) = self.buffers.iter().position(|b| b.id == bid) else {
+            return;
+        };
+        let Some(dest) = self.buffers[idx].path.clone() else {
+            self.status_message = Some("Untitled buffer: pass a filename to save".into());
+            return;
+        };
+        match self.buffers[idx].save_to(&dest) {
+            Ok(()) => {
+                remove_recovery(&self.cwd, &dest.to_string_lossy());
+                if let Some(lang) = LanguageId::from_path(&dest) {
+                    self.lsp.did_save(lang.lsp_id(), &dest);
+                }
+                self.refresh_git_gutter(bid);
+                self.status_message = Some(format!("Saved {}", dest.display()));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Save error: {}", e));
+            }
+        }
+    }
+
+    pub fn close_buffer(&mut self, bid: usize) {
+        if self.buffers.len() <= 1 {
+            self.buffers[0] = TextBuffer::empty(self.alloc_buffer_id());
+            let new_id = self.buffers[0].id;
+            if let Some(p) = self.splits.find_pane_mut(self.active_pane) {
+                p.buffer_id = new_id;
+            }
+            return;
+        }
+        self.buffers.retain(|b| b.id != bid);
+        self.syntax_cache.remove(&bid);
+        self.git_gutters.remove(&bid);
+        let fallback_id = self.buffers[0].id;
+        let mut pane_ids = Vec::new();
+        self.splits.pane_ids(&mut pane_ids);
+        for pid in pane_ids {
+            if let Some(p) = self.splits.find_pane_mut(pid) {
+                if p.buffer_id == bid {
+                    p.buffer_id = fallback_id;
+                }
+            }
+        }
+    }
+
+    pub fn notify_active_buffer_changed(&mut self) {
+        let bid = self.active_buffer_id();
+        let Some(idx) = self.buffers.iter().position(|b| b.id == bid) else {
+            return;
+        };
+        if self.buffers[idx].is_large_file {
+            return;
+        }
+        if let Some(path) = self.buffers[idx].path.clone() {
+            if let Some(lang) = LanguageId::from_path(&path) {
+                let text = self.buffers[idx].full_text();
+                self.lsp.did_change(lang.lsp_id(), &path, &text);
+            }
+        }
+        self.refresh_git_gutter(bid);
+    }
+
+    pub fn insert_newline(&mut self) {
+        let tab_size = self.config.tab_size;
+        let insert_spaces = self.config.insert_spaces;
+        let auto_indent = self.config.auto_indent;
+        let text = if auto_indent {
+            let b = self.active_buffer_mut();
+            let pos = b.cursors.primary().pos;
+            auto_indent_newline(b, pos, tab_size, insert_spaces)
+        } else {
+            "\n".to_string()
+        };
+        self.active_buffer_mut().insert_text_at_cursors(&text);
+        self.notify_active_buffer_changed();
+    }
+
+    pub fn toggle_comment(&mut self) {
+        let bid = self.active_buffer_id();
+        let Some(idx) = self.buffers.iter().position(|b| b.id == bid) else {
+            return;
+        };
+        let lang = self.buffers[idx]
+            .path
+            .as_ref()
+            .and_then(|p| LanguageId::from_path(p));
+        toggle_line_comments(&mut self.buffers[idx], lang);
+        self.notify_active_buffer_changed();
+    }
+
+    pub fn copy_selection(&mut self) {
+        let b = self.active_buffer_mut();
+        let mut pieces = Vec::new();
+        let cursors = b.cursors.cursors.clone();
+        for c in cursors {
+            if let Some((s, e)) = c.selection() {
+                pieces.push(b.slice_string(s, e));
+            } else {
+                let ls = b.line_start_at(c.pos);
+                let le = b.line_end_at(c.pos);
+                let mut line = b.slice_string(ls, le);
+                line.push('\n');
+                pieces.push(line);
+            }
+        }
+        let text = pieces.join("\n");
+        self.clipboard.set(text);
+        self.status_message = Some("Copied to clipboard".into());
+    }
+
+    pub fn cut_selection(&mut self) {
+        self.copy_selection();
+        let b = self.active_buffer_mut();
+        let has_sel = b.cursors.cursors.iter().any(|c| c.selection().is_some());
+        if has_sel {
+            b.backspace_at_cursors();
+        } else {
+            // Cut entire current line
+            let pos = b.cursors.primary().pos;
+            let ls = b.line_start_at(pos);
+            let le = b.line_end_at(pos);
+            let del_end = if le < b.byte_len() { le + 1 } else { le };
+            b.apply_edits(vec![(ls, del_end, String::new())]);
+        }
+        self.notify_active_buffer_changed();
+    }
+
+    pub fn paste_clipboard(&mut self) {
+        let text = self.clipboard.get();
+        if !text.is_empty() {
+            self.active_buffer_mut().insert_text_at_cursors(&text);
+            self.notify_active_buffer_changed();
+        }
+    }
+
+    pub fn move_cursors_vertical(&mut self, delta: isize, extend: bool) {
+        let tab_size = self.config.tab_size;
+        let b = self.active_buffer_mut();
+        let total_lines = b.line_count();
+        let mut updated = b.cursors.cursors.clone();
+
+        for c in &mut updated {
+            let (line, byte_col) = b.byte_to_line_col(c.pos);
+            let cur_vcol = c.sticky_col.unwrap_or_else(|| {
+                b.line_at_index(line)
+                    .map(|(_, _, s)| byte_col_to_visual_col(&s, byte_col, tab_size))
+                    .unwrap_or(0)
+            });
+            let target_line = if delta < 0 {
+                line.saturating_sub(delta.unsigned_abs())
+            } else {
+                (line + delta as usize).min(total_lines.saturating_sub(1))
+            };
+            if let Some((ls, _, target_str)) = b.line_at_index(target_line) {
+                let target_bcol = visual_col_to_byte_col(&target_str, cur_vcol, tab_size);
+                c.move_to(ls + target_bcol, extend);
+                c.sticky_col = Some(cur_vcol);
+            }
+        }
+        b.cursors.cursors = updated;
+        b.cursors.normalize();
+    }
+
+    pub fn move_cursors_horizontal(&mut self, forward: bool, word: bool, extend: bool) {
+        let b = self.active_buffer_mut();
+        let mut updated = b.cursors.cursors.clone();
+        for c in &mut updated {
+            let new_pos = match (forward, word) {
+                (false, false) => b.prev_char_boundary(c.pos),
+                (true, false) => b.next_char_boundary(c.pos),
+                (false, true) => b.word_left(c.pos),
+                (true, true) => b.word_right(c.pos),
+            };
+            c.move_to(new_pos, extend);
+            c.sticky_col = None;
+        }
+        b.cursors.cursors = updated;
+        b.cursors.normalize();
+    }
+
+    pub fn move_cursors_home_end(&mut self, to_end: bool, extend: bool) {
+        let b = self.active_buffer_mut();
+        let mut updated = b.cursors.cursors.clone();
+        for c in &mut updated {
+            let target = if to_end {
+                b.line_end_at(c.pos)
+            } else {
+                let ls = b.line_start_at(c.pos);
+                let le = b.line_end_at(c.pos);
+                let line_str = b.slice_string(ls, le);
+                let first_non_ws = line_str
+                    .char_indices()
+                    .find(|(_, ch)| !ch.is_whitespace())
+                    .map(|(i, _)| ls + i)
+                    .unwrap_or(ls);
+                if c.pos == first_non_ws {
+                    ls
+                } else {
+                    first_non_ws
+                }
+            };
+            c.move_to(target, extend);
+            c.sticky_col = None;
+        }
+        b.cursors.cursors = updated;
+        b.cursors.normalize();
+    }
+
+    pub fn split_active_pane(&mut self, dir: SplitDir) {
+        let new_id = self.next_pane_id;
+        self.next_pane_id += 1;
+        if self.splits.split_pane(self.active_pane, new_id, dir) {
+            self.active_pane = new_id;
+        }
+    }
+
+    pub fn close_active_split(&mut self) {
+        let target = self.active_pane;
+        if self.splits.close_pane(target) {
+            let mut ids = Vec::new();
+            self.splits.pane_ids(&mut ids);
+            if let Some(&first) = ids.first() {
+                self.active_pane = first;
+            }
+        }
+    }
+
+    pub fn toggle_terminal(&mut self) {
+        if self.terminal_open {
+            self.terminal_open = false;
+            if self.focus == Focus::Terminal {
+                self.focus = Focus::Editor;
+            }
+        } else {
+            if self.terminal.is_none() {
+                match EmbeddedTerminal::spawn(&self.cwd, 12, 80) {
+                    Ok(term) => self.terminal = Some(term),
+                    Err(e) => {
+                        self.status_message = Some(format!("Terminal error: {}", e));
+                        return;
+                    }
+                }
+            }
+            self.terminal_open = true;
+            self.focus = Focus::Terminal;
+        }
+    }
+
+    pub fn open_quick_open(&mut self, prefix: &str) {
+        let mut p = PaletteState::quick_open(prefix);
+        let buf_list: Vec<(usize, String)> = self
+            .buffers
+            .iter()
+            .map(|b| (b.id, b.display_name()))
+            .collect();
+        p.update_quick_open(&self.cwd, &self.project_files, &buf_list);
+        self.palette = Some(p);
+    }
+
+    pub fn refresh_palette(&mut self) {
+        let Some(ref mut pal) = self.palette else {
+            return;
+        };
+        match pal.mode {
+            OverlayMode::QuickOpen => {
+                let buf_list: Vec<(usize, String)> = self
+                    .buffers
+                    .iter()
+                    .map(|b| (b.id, b.display_name()))
+                    .collect();
+                pal.update_quick_open(&self.cwd, &self.project_files, &buf_list);
+            }
+            OverlayMode::LiveGrep => {
+                let q = pal.query.clone();
+                let hits = grep_project(&self.cwd, &q, 80);
+                pal.items = hits.into_iter().map(PaletteItem::Grep).collect();
+                pal.selected = 0;
+            }
+            OverlayMode::Find | OverlayMode::Replace => {
+                let q = pal.query.clone();
+                let use_regex = pal.use_regex;
+                let matches = find_in_buffer(self.active_buffer_mut(), &q, use_regex);
+                self.search_matches = matches;
+                if self.search_matches.is_empty() {
+                    self.active_match_idx = None;
+                } else {
+                    let cur = self.active_buffer_mut().cursors.primary().pos;
+                    let idx = self
+                        .search_matches
+                        .iter()
+                        .position(|m| m.start >= cur)
+                        .unwrap_or(0);
+                    self.active_match_idx = Some(idx);
+                    let m = self.search_matches[idx];
+                    let b = self.active_buffer_mut();
+                    b.cursors.collapse_to_primary();
+                    b.cursors.primary_mut().anchor = Some(m.start);
+                    b.cursors.primary_mut().pos = m.end;
+                }
+            }
+        }
+    }
+
+    pub fn jump_search_match(&mut self, forward: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len();
+        let next = match self.active_match_idx {
+            Some(i) if forward => (i + 1) % len,
+            Some(i) => (i + len - 1) % len,
+            None => 0,
+        };
+        self.active_match_idx = Some(next);
+        let m = self.search_matches[next];
+        let b = self.active_buffer_mut();
+        b.cursors.collapse_to_primary();
+        b.cursors.primary_mut().anchor = Some(m.start);
+        b.cursors.primary_mut().pos = m.end;
+    }
+
+    pub fn replace_all_in_buffer(&mut self) {
+        let Some(ref pal) = self.palette else {
+            return;
+        };
+        let repl = pal.replace_query.clone();
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let edits: Vec<(usize, usize, String)> = self
+            .search_matches
+            .iter()
+            .map(|m| (m.start, m.end, repl.clone()))
+            .collect();
+        let count = edits.len();
+        self.active_buffer_mut().apply_edits(edits);
+        self.notify_active_buffer_changed();
+        self.status_message = Some(format!("Replaced {} occurrence(s)", count));
+        self.refresh_palette();
+    }
+
+    pub fn execute_command_id(&mut self, id: &str) {
+        match id {
+            "save" => self.save_active_buffer(),
+            "new_file" => self.new_untitled_buffer(),
+            "close_tab" => {
+                let bid = self.active_buffer_id();
+                self.close_buffer(bid);
+            }
+            "toggle_sidebar" => {
+                self.sidebar_open = !self.sidebar_open;
+                self.focus = if self.sidebar_open {
+                    Focus::Sidebar
+                } else {
+                    Focus::Editor
+                };
+            }
+            "toggle_terminal" => self.toggle_terminal(),
+            "toggle_wrap" => {
+                self.config.soft_wrap = !self.config.soft_wrap;
+                self.status_message = Some(if self.config.soft_wrap {
+                    "Soft wrap: ON".into()
+                } else {
+                    "Soft wrap: OFF".into()
+                });
+            }
+            "split_h" => self.split_active_pane(SplitDir::Horizontal),
+            "split_v" => self.split_active_pane(SplitDir::Vertical),
+            "close_split" => self.close_active_split(),
+            "next_theme" => {
+                self.theme = self.theme.next_theme();
+                self.status_message = Some(format!("Theme: {}", self.theme.name));
+            }
+            "find" => self.palette = Some(PaletteState::find(false)),
+            "replace" => self.palette = Some(PaletteState::find(true)),
+            "live_grep" => self.palette = Some(PaletteState::live_grep()),
+            "toggle_comment" => self.toggle_comment(),
+            "select_next" => {
+                self.active_buffer_mut().select_next_occurrence();
+            }
+            "lsp_hover" => self.trigger_lsp_hover(),
+            "lsp_def" => self.trigger_lsp_definition(),
+            "lsp_complete" => self.trigger_lsp_completion(),
+            "lsp_format" => self.trigger_lsp_format(),
+            "quit" => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    pub fn trigger_lsp_hover(&mut self) {
+        let (path_opt, line, col) = {
+            let b = self.active_buffer_mut();
+            let pos = b.cursors.primary().pos;
+            let (l, c) = b.byte_to_line_col(pos);
+            (b.path.clone(), l, c)
+        };
+        if let Some(path) = path_opt {
+            if let Some(lang) = LanguageId::from_path(&path) {
+                self.lsp.request_hover(lang.lsp_id(), &path, line, col);
+            }
+        }
+    }
+
+    pub fn trigger_lsp_definition(&mut self) {
+        let (path_opt, line, col) = {
+            let b = self.active_buffer_mut();
+            let pos = b.cursors.primary().pos;
+            let (l, c) = b.byte_to_line_col(pos);
+            (b.path.clone(), l, c)
+        };
+        if let Some(path) = path_opt {
+            if let Some(lang) = LanguageId::from_path(&path) {
+                self.lsp.request_definition(lang.lsp_id(), &path, line, col);
+            }
+        }
+    }
+
+    pub fn trigger_lsp_completion(&mut self) {
+        let (path_opt, line, col) = {
+            let b = self.active_buffer_mut();
+            let pos = b.cursors.primary().pos;
+            let (l, c) = b.byte_to_line_col(pos);
+            (b.path.clone(), l, c)
+        };
+        if let Some(path) = path_opt {
+            if let Some(lang) = LanguageId::from_path(&path) {
+                self.lsp.request_completion(lang.lsp_id(), &path, line, col);
+            }
+        }
+    }
+
+    pub fn trigger_lsp_format(&mut self) {
+        let path_opt = self.active_buffer_mut().path.clone();
+        if let Some(path) = path_opt {
+            if let Some(lang) = LanguageId::from_path(&path) {
+                self.lsp.request_formatting(
+                    lang.lsp_id(),
+                    &path,
+                    self.config.tab_size,
+                    self.config.insert_spaces,
+                );
+            }
+        }
+    }
+}

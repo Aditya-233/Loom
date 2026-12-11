@@ -1,0 +1,544 @@
+use crate::config::LspServerConfig;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct Diagnostic {
+    pub line: usize,
+    pub col: usize,
+    pub severity: DiagSeverity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletionItem {
+    pub label: String,
+    pub insert_text: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextEdit {
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum LspEvent {
+    Diagnostics {
+        path: PathBuf,
+        items: Vec<Diagnostic>,
+    },
+    Hover {
+        text: String,
+    },
+    Definition {
+        path: PathBuf,
+        line: usize,
+        col: usize,
+    },
+    Completions {
+        items: Vec<CompletionItem>,
+    },
+    FormatEdits {
+        path: PathBuf,
+        edits: Vec<TextEdit>,
+    },
+    Status(String),
+}
+
+#[derive(Debug, Clone)]
+enum PendingKind {
+    Hover,
+    Definition,
+    Completion,
+    Formatting(PathBuf),
+}
+
+struct LspServer {
+    _child: Child,
+    stdin: ChildStdin,
+    next_id: i64,
+    pending_tx: Sender<(i64, PendingKind)>,
+    opened_docs: HashMap<PathBuf, i64>,
+}
+
+impl LspServer {
+    fn spawn(
+        cfg: &LspServerConfig,
+        root: &Path,
+        event_tx: Sender<LspEvent>,
+    ) -> Result<Self, String> {
+        let mut child = Command::new(&cfg.command)
+            .args(&cfg.args)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn {}: {}", cfg.command, e))?;
+
+        let stdin = child.stdin.take().ok_or("Missing LSP stdin")?;
+        let stdout = child.stdout.take().ok_or("Missing LSP stdout")?;
+        let (pending_tx, pending_rx) = mpsc::channel::<(i64, PendingKind)>();
+
+        // Background stdout JSON-RPC reader thread
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut pending: HashMap<i64, PendingKind> = HashMap::new();
+            loop {
+                while let Ok((id, kind)) = pending_rx.try_recv() {
+                    pending.insert(id, kind);
+                }
+                let Some(msg) = read_rpc_message(&mut reader) else {
+                    break;
+                };
+                while let Ok((id, kind)) = pending_rx.try_recv() {
+                    pending.insert(id, kind);
+                }
+                handle_incoming_rpc(msg, &mut pending, &event_tx);
+            }
+        });
+
+        let mut server = Self {
+            _child: child,
+            stdin,
+            next_id: 1,
+            pending_tx,
+            opened_docs: HashMap::new(),
+        };
+
+        let root_uri = path_to_uri(root);
+        let init_id = server.alloc_id();
+        let _ = server.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {
+                "processId": std::process::id(),
+                "rootUri": root_uri,
+                "capabilities": {
+                    "textDocument": {
+                        "synchronization": { "didSave": true },
+                        "completion": { "completionItem": { "snippetSupport": false } },
+                        "hover": { "contentFormat": ["plaintext", "markdown"] },
+                        "definition": {},
+                        "formatting": {},
+                        "publishDiagnostics": {}
+                    }
+                }
+            }
+        }));
+        let _ = server.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": {}
+        }));
+
+        Ok(server)
+    }
+
+    fn alloc_id(&mut self) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn send_raw(&mut self, value: &Value) -> std::io::Result<()> {
+        let body = value.to_string();
+        let header = format!("Content-Length: {}\r\n\r\n", body.len());
+        self.stdin.write_all(header.as_bytes())?;
+        self.stdin.write_all(body.as_bytes())?;
+        self.stdin.flush()
+    }
+}
+
+/// Manages at most one lightweight stdio LSP server per language ID.
+pub struct LspManager {
+    configs: HashMap<String, LspServerConfig>,
+    root: PathBuf,
+    servers: HashMap<String, LspServer>,
+    failed_langs: HashMap<String, String>,
+    event_tx: Sender<LspEvent>,
+    pub event_rx: Receiver<LspEvent>,
+}
+
+impl LspManager {
+    pub fn new(configs: HashMap<String, LspServerConfig>, root: PathBuf) -> Self {
+        let (event_tx, event_rx) = mpsc::channel();
+        Self {
+            configs,
+            root,
+            servers: HashMap::new(),
+            failed_langs: HashMap::new(),
+            event_tx,
+            event_rx,
+        }
+    }
+
+    fn ensure_server(&mut self, lang: &str) -> Option<&mut LspServer> {
+        if self.failed_langs.contains_key(lang) {
+            return None;
+        }
+        if !self.servers.contains_key(lang) {
+            let cfg = self.configs.get(lang)?;
+            if !cfg.enabled {
+                return None;
+            }
+            match LspServer::spawn(cfg, &self.root, self.event_tx.clone()) {
+                Ok(srv) => {
+                    let _ = self
+                        .event_tx
+                        .send(LspEvent::Status(format!("LSP: {} ready", cfg.command)));
+                    self.servers.insert(lang.to_string(), srv);
+                }
+                Err(err) => {
+                    self.failed_langs.insert(lang.to_string(), err);
+                    return None;
+                }
+            }
+        }
+        self.servers.get_mut(lang)
+    }
+
+    pub fn did_open(&mut self, lang: &str, path: &Path, text: &str) {
+        let Some(srv) = self.ensure_server(lang) else {
+            return;
+        };
+        if srv.opened_docs.contains_key(path) {
+            return;
+        }
+        srv.opened_docs.insert(path.to_path_buf(), 1);
+        let _ = srv.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": path_to_uri(path),
+                    "languageId": lang,
+                    "version": 1,
+                    "text": text
+                }
+            }
+        }));
+    }
+
+    pub fn did_change(&mut self, lang: &str, path: &Path, full_text: &str) {
+        let Some(srv) = self.servers.get_mut(lang) else {
+            return;
+        };
+        let ver = srv
+            .opened_docs
+            .entry(path.to_path_buf())
+            .and_modify(|v| *v += 1)
+            .or_insert(1);
+        let version = *ver;
+        let _ = srv.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path), "version": version },
+                "contentChanges": [{ "text": full_text }]
+            }
+        }));
+    }
+
+    pub fn did_save(&mut self, lang: &str, path: &Path) {
+        let Some(srv) = self.servers.get_mut(lang) else {
+            return;
+        };
+        let _ = srv.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path) }
+            }
+        }));
+    }
+
+    pub fn request_hover(&mut self, lang: &str, path: &Path, line: usize, col: usize) {
+        let Some(srv) = self.ensure_server(lang) else {
+            return;
+        };
+        let id = srv.alloc_id();
+        let _ = srv.pending_tx.send((id, PendingKind::Hover));
+        let _ = srv.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": col }
+            }
+        }));
+    }
+
+    pub fn request_definition(&mut self, lang: &str, path: &Path, line: usize, col: usize) {
+        let Some(srv) = self.ensure_server(lang) else {
+            return;
+        };
+        let id = srv.alloc_id();
+        let _ = srv.pending_tx.send((id, PendingKind::Definition));
+        let _ = srv.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/definition",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": col }
+            }
+        }));
+    }
+
+    pub fn request_completion(&mut self, lang: &str, path: &Path, line: usize, col: usize) {
+        let Some(srv) = self.ensure_server(lang) else {
+            return;
+        };
+        let id = srv.alloc_id();
+        let _ = srv.pending_tx.send((id, PendingKind::Completion));
+        let _ = srv.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": col }
+            }
+        }));
+    }
+
+    pub fn request_formatting(&mut self, lang: &str, path: &Path, tab_size: usize, insert_spaces: bool) {
+        let Some(srv) = self.ensure_server(lang) else {
+            return;
+        };
+        let id = srv.alloc_id();
+        let _ = srv
+            .pending_tx
+            .send((id, PendingKind::Formatting(path.to_path_buf())));
+        let _ = srv.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/formatting",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path) },
+                "options": {
+                    "tabSize": tab_size,
+                    "insertSpaces": insert_spaces
+                }
+            }
+        }));
+    }
+}
+
+fn read_rpc_message<R: BufRead>(reader: &mut R) -> Option<Value> {
+    let mut content_len: Option<usize> = None;
+    let mut header = String::new();
+    loop {
+        header.clear();
+        let n = reader.read_line(&mut header).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let line = header.trim();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(val) = line
+            .strip_prefix("Content-Length:")
+            .or_else(|| line.strip_prefix("content-length:"))
+        {
+            content_len = val.trim().parse::<usize>().ok();
+        }
+    }
+    let len = content_len?;
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+fn handle_incoming_rpc(
+    msg: Value,
+    pending: &mut HashMap<i64, PendingKind>,
+    tx: &Sender<LspEvent>,
+) {
+    if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
+        if method == "textDocument/publishDiagnostics" {
+            if let Some(params) = msg.get("params") {
+                if let Some(uri) = params.get("uri").and_then(|v| v.as_str()) {
+                    if let Some(path) = uri_to_path(uri) {
+                        let mut items = Vec::new();
+                        if let Some(arr) = params.get("diagnostics").and_then(|v| v.as_array()) {
+                            for d in arr {
+                                let line = d["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
+                                let col = d["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
+                                let sev = match d["severity"].as_u64().unwrap_or(1) {
+                                    1 => DiagSeverity::Error,
+                                    2 => DiagSeverity::Warning,
+                                    _ => DiagSeverity::Info,
+                                };
+                                let message = d["message"].as_str().unwrap_or("").to_string();
+                                items.push(Diagnostic {
+                                    line,
+                                    col,
+                                    severity: sev,
+                                    message,
+                                });
+                            }
+                        }
+                        let _ = tx.send(LspEvent::Diagnostics { path, items });
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some(id) = msg.get("id").and_then(|v| v.as_i64()) {
+        if let Some(kind) = pending.remove(&id) {
+            let result = msg.get("result");
+            match kind {
+                PendingKind::Hover => {
+                    if let Some(text) = result.and_then(extract_hover_text) {
+                        let _ = tx.send(LspEvent::Hover { text });
+                    }
+                }
+                PendingKind::Definition => {
+                    if let Some((path, line, col)) = result.and_then(extract_definition) {
+                        let _ = tx.send(LspEvent::Definition { path, line, col });
+                    }
+                }
+                PendingKind::Completion => {
+                    if let Some(items) = result.map(extract_completions) {
+                        if !items.is_empty() {
+                            let _ = tx.send(LspEvent::Completions { items });
+                        }
+                    }
+                }
+                PendingKind::Formatting(path) => {
+                    if let Some(edits) = result.map(extract_text_edits) {
+                        if !edits.is_empty() {
+                            let _ = tx.send(LspEvent::FormatEdits { path, edits });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_hover_text(val: &Value) -> Option<String> {
+    let contents = val.get("contents")?;
+    if let Some(s) = contents.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(s) = contents.get("value").and_then(|v| v.as_str()) {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = contents.as_array() {
+        let joined: Vec<String> = arr
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .map(String::from)
+                    .or_else(|| item.get("value").and_then(|v| v.as_str()).map(String::from))
+            })
+            .collect();
+        if !joined.is_empty() {
+            return Some(joined.join("\n"));
+        }
+    }
+    None
+}
+
+fn extract_definition(val: &Value) -> Option<(PathBuf, usize, usize)> {
+    let loc = if let Some(arr) = val.as_array() {
+        arr.first()?
+    } else {
+        val
+    };
+    let uri = loc
+        .get("uri")
+        .or_else(|| loc.get("targetUri"))
+        .and_then(|v| v.as_str())?;
+    let range = loc
+        .get("range")
+        .or_else(|| loc.get("targetSelectionRange"))
+        .or_else(|| loc.get("targetRange"))?;
+    let line = range["start"]["line"].as_u64()? as usize;
+    let col = range["start"]["character"].as_u64()? as usize;
+    Some((uri_to_path(uri)?, line, col))
+}
+
+fn extract_completions(val: &Value) -> Vec<CompletionItem> {
+    let arr = val
+        .get("items")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array());
+    let Some(arr) = arr else {
+        return Vec::new();
+    };
+    arr.iter()
+        .take(50)
+        .filter_map(|item| {
+            let label = item.get("label")?.as_str()?.to_string();
+            let insert_text = item
+                .get("insertText")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&label)
+                .to_string();
+            let detail = item
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            Some(CompletionItem {
+                label,
+                insert_text,
+                detail,
+            })
+        })
+        .collect()
+}
+
+fn extract_text_edits(val: &Value) -> Vec<TextEdit> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|e| {
+            let r = e.get("range")?;
+            Some(TextEdit {
+                start_line: r["start"]["line"].as_u64()? as usize,
+                start_col: r["start"]["character"].as_u64()? as usize,
+                end_line: r["end"]["line"].as_u64()? as usize,
+                end_col: r["end"]["character"].as_u64()? as usize,
+                new_text: e.get("newText")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+pub fn path_to_uri(path: &Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    format!("file://{}", abs.to_string_lossy())
+}
+
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let stripped = uri.strip_prefix("file://")?;
+    Some(PathBuf::from(stripped.replace("%20", " ")))
+}
