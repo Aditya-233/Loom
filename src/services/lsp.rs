@@ -31,6 +31,7 @@ pub struct CompletionItem {
     pub insert_text: String,
     pub is_snippet: bool,
     pub detail: Option<String>,
+    pub kind: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +217,12 @@ impl LspServer {
         let legend_for_reader = Arc::clone(&semantic_legend);
         let server_name = cfg.command.clone();
         let server_name_for_reader = server_name.clone();
+        let python_venv = if server_name == "pyright-langserver" {
+            detect_python_venv(root).map(|p| p.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        let python_venv_for_reader = python_venv.clone();
 
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -237,6 +244,7 @@ impl LspServer {
                     &event_tx,
                     &stdin_for_reader,
                     &legend_for_reader,
+                    python_venv_for_reader.as_deref(),
                 );
             }
         });
@@ -271,6 +279,9 @@ impl LspServer {
                     "uri": root_uri,
                     "name": root_name
                 }],
+                "initializationOptions": {
+                    "provideFormatter": true
+                },
                 "capabilities": {
                     "workspace": {
                         "configuration": true,
@@ -319,6 +330,19 @@ impl LspServer {
             "method": "initialized",
             "params": {}
         }));
+        if let Some(ref py_path) = python_venv {
+            let _ = server.send_raw(&json!({
+                "jsonrpc": "2.0",
+                "method": "workspace/didChangeConfiguration",
+                "params": {
+                    "settings": {
+                        "python": {
+                            "pythonPath": py_path
+                        }
+                    }
+                }
+            }));
+        }
 
         Ok(server)
     }
@@ -399,6 +423,10 @@ impl LspManager {
         }
     }
 
+    pub fn has_server(&self, lang: &str) -> bool {
+        self.servers.get(lang).map_or(false, |v| !v.is_empty())
+    }
+
     pub fn mark_installed(&mut self, group: &str) {
         self.installing_groups.remove(group);
         for lang in langs_for_group(group) {
@@ -430,7 +458,10 @@ impl LspManager {
                 // Only auto-install primary servers or known npm companion servers (eslint)
                 let is_primary = idx == 0;
                 if let Some(group) = lsp_group_for_command(&cfg.command) {
-                    if is_primary || cfg.command == "vscode-eslint-language-server" {
+                    if is_primary
+                        || cfg.command == "vscode-eslint-language-server"
+                        || cfg.command == "ruff"
+                    {
                         if self.installing_groups.insert(group.to_string()) {
                             let tx = self.event_tx.clone();
                             let group_owned = group.to_string();
@@ -719,17 +750,33 @@ fn handle_incoming_rpc(
     tx: &Sender<LspEvent>,
     stdin: &Arc<Mutex<ChildStdin>>,
     semantic_legend: &Arc<Mutex<Vec<String>>>,
+    python_venv: Option<&str>,
 ) {
     // Handle server-initiated requests (both "id" and "method" present)
     if let (Some(req_id), Some(method)) = (msg.get("id"), msg.get("method").and_then(|v| v.as_str()))
     {
         match method {
             "workspace/configuration" => {
-                let count = msg
+                let items = msg
                     .pointer("/params/items")
-                    .and_then(|v| v.as_array())
-                    .map_or(1, |a| a.len());
-                let results = vec![json!({}); count];
+                    .and_then(|v| v.as_array());
+                let results: Vec<Value> = if let Some(arr) = items {
+                    arr.iter()
+                        .map(|it| {
+                            let section = it.get("section").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(py) = python_venv {
+                                if section == "python" {
+                                    return json!({ "pythonPath": py });
+                                } else if section.is_empty() {
+                                    return json!({ "python": { "pythonPath": py } });
+                                }
+                            }
+                            json!({})
+                        })
+                        .collect()
+                } else {
+                    vec![json!({})]
+                };
                 let _ = write_rpc_message(
                     stdin,
                     &json!({
@@ -889,11 +936,8 @@ fn handle_incoming_rpc(
                     }
                 }
                 PendingKind::Formatting(path) => {
-                    if let Some(edits) = result.map(extract_text_edits) {
-                        if !edits.is_empty() {
-                            let _ = tx.send(LspEvent::FormatEdits { path, edits });
-                        }
-                    }
+                    let edits = result.map(extract_text_edits).unwrap_or_default();
+                    let _ = tx.send(LspEvent::FormatEdits { path, edits });
                 }
                 PendingKind::SemanticTokens(path) => {
                     if let Some(data) = result
@@ -1021,11 +1065,13 @@ fn extract_completions(val: &Value) -> Vec<CompletionItem> {
                 .get("detail")
                 .and_then(|v| v.as_str())
                 .map(String::from);
+            let kind = item.get("kind").and_then(|v| v.as_u64());
             Some(CompletionItem {
                 label,
                 insert_text: raw_insert,
                 is_snippet,
                 detail,
+                kind,
             })
         })
         .collect()
@@ -1059,20 +1105,11 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(stripped.replace("%20", " ")))
 }
 
-pub fn lsp_group_for_lang(lang: &str) -> Option<&'static str> {
-    match lang {
-        "c" | "cpp" => Some("clangd"),
-        "python" => Some("pyright"),
-        "javascript" | "typescript" | "tsx" => Some("ts"),
-        "json" | "html" | "css" => Some("vscode-langservers"),
-        _ => None,
-    }
-}
-
 pub fn lsp_group_for_command(cmd: &str) -> Option<&'static str> {
     match cmd {
         "clangd" => Some("clangd"),
         "pyright-langserver" => Some("pyright"),
+        "ruff" => Some("ruff"),
         "typescript-language-server" => Some("ts"),
         "vscode-json-language-server"
         | "vscode-html-language-server"
@@ -1086,6 +1123,7 @@ pub fn langs_for_group(group: &str) -> &'static [&'static str] {
     match group {
         "clangd" => &["c", "cpp"],
         "pyright" => &["python"],
+        "ruff" => &["python"],
         "ts" => &["javascript", "typescript", "tsx"],
         "vscode-langservers" => &["json", "html", "css", "javascript", "typescript", "tsx"],
         _ => &[],
@@ -1148,6 +1186,7 @@ fn resolve_lsp_binary(cmd: &str) -> Option<PathBuf> {
             let p = cache.join("pyright/node_modules/.bin/pyright-langserver");
             p.is_file().then_some(p)
         }
+        "ruff" => find_cached_ruff(&cache),
         "typescript-language-server" => {
             let p = cache.join("ts/node_modules/.bin/typescript-language-server");
             p.is_file().then_some(p)
@@ -1173,6 +1212,7 @@ fn auto_install_lsp_group(group: &str, cache_dir: &Path, tx: &Sender<LspEvent>) 
     let res = match group {
         "clangd" => install_clangd_from_github(cache_dir),
         "pyright" => install_npm_lsp(&cache_dir.join("pyright"), &["pyright"]),
+        "ruff" => install_ruff_from_github(cache_dir),
         "ts" => install_npm_lsp(
             &cache_dir.join("ts"),
             &["typescript-language-server", "typescript"],
@@ -1266,6 +1306,116 @@ fn install_clangd_from_github(cache_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Auto-detect a Python virtual environment (`.venv`, `venv`, `.env`, or `$VIRTUAL_ENV`)
+/// walking upward from the workspace root so `pyright-langserver` resolves installed packages.
+pub fn detect_python_venv(root: &Path) -> Option<PathBuf> {
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        if !venv.is_empty() {
+            for bin in ["bin/python", "bin/python3"] {
+                let cand = PathBuf::from(&venv).join(bin);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    let mut cur = Some(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    while let Some(dir) = cur {
+        for name in [".venv", "venv", ".env"] {
+            for bin in ["bin/python", "bin/python3"] {
+                let cand = dir.join(name).join(bin);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        cur = dir.parent().map(|p| p.to_path_buf());
+    }
+    None
+}
+
+fn find_cached_ruff(cache_dir: &Path) -> Option<PathBuf> {
+    let base = cache_dir.join("ruff");
+    let direct = base.join("ruff");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(&base).ok()?;
+    for entry in entries.flatten() {
+        let cand = entry.path().join("ruff");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Auto-install `ruff` from `astral-sh/ruff` GitHub releases into `~/.local/share/loom/lsp/ruff/`.
+fn install_ruff_from_github(cache_dir: &Path) -> Result<(), String> {
+    let target_triple = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        (os, arch) => return Err(format!("unsupported platform {}-{}", os, arch)),
+    };
+    let meta_out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: loom-editor",
+            "https://api.github.com/repos/astral-sh/ruff/releases/latest",
+        ])
+        .output()
+        .map_err(|e| format!("curl required for ruff download: {}", e))?;
+    if !meta_out.status.success() {
+        return Err("failed to query ruff GitHub release".into());
+    }
+    let release: Value =
+        serde_json::from_slice(&meta_out.stdout).map_err(|e| format!("bad JSON: {}", e))?;
+    let want_name = format!("ruff-{}.tar.gz", target_triple);
+    let url = release["assets"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| a["name"].as_str() == Some(want_name.as_str()))
+                .and_then(|a| a["browser_download_url"].as_str())
+        })
+        .ok_or_else(|| format!("release asset {} not found", want_name))?;
+
+    let target_dir = cache_dir.join("ruff");
+    std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+    let tar_path = target_dir.join(&want_name);
+
+    let dl = Command::new("curl")
+        .args(["-fsSL", "-o"])
+        .arg(&tar_path)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("curl download failed: {}", e))?;
+    if !dl.success() {
+        return Err("failed downloading ruff archive".into());
+    }
+
+    let untar = Command::new("tar")
+        .args(["-xzf"])
+        .arg(&tar_path)
+        .args(["-C"])
+        .arg(&target_dir)
+        .status()
+        .map_err(|e| format!("tar required to extract ruff: {}", e))?;
+    let _ = std::fs::remove_file(&tar_path);
+    if !untar.success() {
+        return Err("failed extracting ruff archive".into());
+    }
+    if find_cached_ruff(cache_dir).is_none() {
+        return Err("ruff binary missing after extraction".into());
+    }
+    Ok(())
+}
+
 fn install_npm_lsp(prefix_dir: &Path, packages: &[&str]) -> Result<(), String> {
     std::fs::create_dir_all(prefix_dir).map_err(|e| e.to_string())?;
     let mut cmd = Command::new("npm");
@@ -1321,5 +1471,21 @@ mod tests {
         assert_eq!(toks[0], SemanticToken { line: 5, col: 2, len: 6, token_type: "type".into() });
         assert_eq!(toks[1], SemanticToken { line: 5, col: 14, len: 1, token_type: "variable".into() });
         assert_eq!(toks[2], SemanticToken { line: 7, col: 4, len: 5, token_type: "function".into() });
+    }
+
+    #[test]
+    fn detects_dot_venv_in_parent_directory() {
+        let base = std::env::temp_dir().join("loom_test_venv_detect");
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("nested/sub");
+        let bin = base.join(".venv/bin");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let py = bin.join("python");
+        std::fs::write(&py, "#!/bin/sh\n").unwrap();
+        let found = detect_python_venv(&sub);
+        assert!(found.is_some());
+        assert!(found.unwrap().ends_with(".venv/bin/python"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

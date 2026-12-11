@@ -12,6 +12,8 @@ pub struct Config {
     pub soft_wrap: bool,
     pub show_line_numbers: bool,
     pub auto_indent: bool,
+    #[serde(default = "default_true")]
+    pub format_on_save: bool,
     pub sidebar_width: u16,
     pub terminal_height_pct: u16,
     pub large_file_threshold_mb: u64,
@@ -118,6 +120,7 @@ impl Default for Config {
             soft_wrap: false,
             show_line_numbers: true,
             auto_indent: true,
+            format_on_save: true,
             sidebar_width: 28,
             terminal_height_pct: 30,
             large_file_threshold_mb: 16,

@@ -76,6 +76,9 @@ pub struct App {
     pub dragging_selection: bool,
     pub resizing_terminal: bool,
     pub hovering_term_border: bool,
+    pub markdown_preview: bool,
+    pub md_preview_scroll: usize,
+    pub pending_save_after_format: Option<(usize, PathBuf, Instant)>,
     pub last_recovery: Instant,
     pub file_launch: bool,
     pub should_quit: bool,
@@ -144,6 +147,9 @@ impl App {
             dragging_selection: false,
             resizing_terminal: false,
             hovering_term_border: false,
+            markdown_preview: false,
+            md_preview_scroll: 0,
+            pending_save_after_format: None,
             last_recovery: Instant::now(),
             file_launch,
             should_quit: false,
@@ -175,6 +181,9 @@ impl App {
                         }
                     }
                 }
+            }
+            if !app.sidebar_open && app.focus == Focus::Sidebar {
+                app.focus = Focus::Editor;
             }
 
             // 2. Restore any crash-recovery dirty buffers
@@ -336,20 +345,33 @@ impl App {
                     self.completion_popup = Some(CompletionPopup::new(items));
                 }
                 LspEvent::FormatEdits { path, edits } => {
-                    if let Some(b) = self
-                        .buffers
-                        .iter_mut()
-                        .find(|b| b.path.as_ref() == Some(&path))
-                    {
-                        let mut byte_edits = Vec::new();
-                        for e in edits {
-                            let s = b.line_to_byte(e.start_line) + e.start_col;
-                            let end = b.line_to_byte(e.end_line) + e.end_col;
-                            byte_edits.push((s.min(b.byte_len()), end.min(b.byte_len()), e.new_text));
+                    let had_edits = !edits.is_empty();
+                    if had_edits {
+                        if let Some(b) = self
+                            .buffers
+                            .iter_mut()
+                            .find(|b| b.path.as_ref() == Some(&path))
+                        {
+                            let mut byte_edits = Vec::new();
+                            for e in edits {
+                                let s = b.line_to_byte(e.start_line) + e.start_col;
+                                let end = b.line_to_byte(e.end_line) + e.end_col;
+                                byte_edits.push((s.min(b.byte_len()), end.min(b.byte_len()), e.new_text));
+                            }
+                            b.apply_edits(byte_edits);
+                            self.notify_active_buffer_changed();
                         }
-                        b.apply_edits(byte_edits);
+                    }
+                    let pending_match = self
+                        .pending_save_after_format
+                        .as_ref()
+                        .map_or(false, |(_, p, _)| p == &path);
+                    if pending_match {
+                        if let Some((bid, dest, _)) = self.pending_save_after_format.take() {
+                            self.finish_save_buffer(bid, dest);
+                        }
+                    } else if had_edits {
                         self.status_message = Some("Formatted via LSP".into());
-                        self.notify_active_buffer_changed();
                     }
                 }
                 LspEvent::ServerInstalled { group } => {
@@ -363,8 +385,8 @@ impl App {
                             }
                             let path = b.path.clone()?;
                             let lang = LanguageId::from_path(&path)?;
-                            if crate::services::lsp::lsp_group_for_lang(lang.lsp_id())
-                                == Some(group.as_str())
+                            if crate::services::lsp::langs_for_group(&group)
+                                .contains(&lang.lsp_id())
                             {
                                 Some((lang.lsp_id().to_string(), path, b.full_text()))
                             } else {
@@ -454,8 +476,24 @@ impl App {
             }
         }
 
+        if let Some((_, _, deadline)) = self.pending_save_after_format {
+            if Instant::now() >= deadline {
+                if let Some((bid, dest, _)) = self.pending_save_after_format.take() {
+                    self.finish_save_buffer(bid, dest);
+                    changed = true;
+                }
+            }
+        }
+
         if let Some(ref term) = self.terminal {
-            if term.take_dirty() {
+            if term.has_exited() {
+                self.terminal = None;
+                self.terminal_open = false;
+                if self.focus == Focus::Terminal {
+                    self.focus = Focus::Editor;
+                }
+                changed = true;
+            } else if term.take_dirty() {
                 changed = true;
             }
         }

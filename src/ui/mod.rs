@@ -1,5 +1,6 @@
 pub mod editor_pane;
 pub mod file_tree;
+pub mod markdown_preview;
 pub mod palette;
 pub mod popups;
 pub mod splits;
@@ -21,6 +22,7 @@ pub struct LayoutMetrics {
     pub panes: Vec<PaneRenderInfo>,
     pub hover_area: Option<Rect>,
     pub hover_max_scroll: usize,
+    pub md_preview_max_scroll: usize,
 }
 
 pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
@@ -95,6 +97,33 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
     let mut active_cursor_screen = (editor_area.x + 4, editor_area.y + 2);
     let mut hardware_cursor: Option<(u16, u16)> = None;
 
+    let active_is_md = app.markdown_preview
+        && markdown_preview::is_markdown_path(
+            app.buffers
+                .iter()
+                .find(|b| b.id == app.active_buffer_id())
+                .and_then(|b| b.path.as_deref()),
+        );
+
+    if active_is_md {
+        let (title_name, md_text) = {
+            let b = app.active_buffer_mut();
+            (b.display_name(), b.full_text())
+        };
+        let max_scroll = markdown_preview::render_markdown_preview(
+            &title_name,
+            &md_text,
+            app.md_preview_scroll,
+            editor_area,
+            buf,
+            &app.theme,
+            &mut app.syntax,
+        );
+        metrics.md_preview_max_scroll = max_scroll;
+        if app.md_preview_scroll > max_scroll {
+            app.md_preview_scroll = max_scroll;
+        }
+    } else {
     for (pane_id, rect) in pane_rects {
         let Some(pane) = app.splits.find_pane(pane_id) else {
             continue;
@@ -103,7 +132,7 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
         // Refresh cached tree-sitter syntax highlights if buffer version changed
         app.ensure_syntax_cache(buf_id);
 
-        let is_focused = app.focus == Focus::Editor && app.active_pane == pane_id;
+        let is_focused = app.focus == Focus::Editor && app.active_pane == pane_id && !app.resizing_terminal;
         let active_bid = app.active_buffer_id();
         let pane_mut = app.splits.find_pane_mut(pane_id).unwrap();
         let Some(buf_idx) = app.buffers.iter().position(|b| b.id == buf_id) else {
@@ -161,6 +190,7 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
             }
         }
         metrics.panes.push(info);
+    }
     }
 
     // Embedded terminal pane

@@ -137,29 +137,32 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
         }
     }
 
-    // Keep primary cursor visible in scroll viewport
+    // Keep primary cursor visible in scroll viewport (only when editor pane is focused,
+    // so opening/resizing the terminal never shifts the file upward)
     let primary_pos = ctx.buffer.cursors.primary().pos;
     let (primary_line, primary_byte_col) = ctx.buffer.byte_to_line_col(primary_pos);
     let vis_rows = text_area.height as usize;
-    if vis_rows > 0 {
-        if primary_line < ctx.pane.scroll_line {
-            ctx.pane.scroll_line = primary_line;
-        } else if primary_line >= ctx.pane.scroll_line + vis_rows {
-            ctx.pane.scroll_line = primary_line + 1 - vis_rows;
-        }
-    }
-    if !ctx.soft_wrap && text_area.width > 0 {
-        if let Some((_, _, line_str)) = ctx.buffer.line_at_index(primary_line) {
-            let vcol = byte_col_to_visual_col(&line_str, primary_byte_col, ctx.tab_size);
-            let w = text_area.width as usize;
-            if vcol < ctx.pane.scroll_col {
-                ctx.pane.scroll_col = vcol;
-            } else if vcol >= ctx.pane.scroll_col + w {
-                ctx.pane.scroll_col = vcol + 1 - w;
+    if ctx.focused {
+        if vis_rows > 0 {
+            if primary_line < ctx.pane.scroll_line {
+                ctx.pane.scroll_line = primary_line;
+            } else if primary_line >= ctx.pane.scroll_line + vis_rows {
+                ctx.pane.scroll_line = primary_line + 1 - vis_rows;
             }
         }
-    } else if ctx.soft_wrap {
-        ctx.pane.scroll_col = 0;
+        if !ctx.soft_wrap && text_area.width > 0 {
+            if let Some((_, _, line_str)) = ctx.buffer.line_at_index(primary_line) {
+                let vcol = byte_col_to_visual_col(&line_str, primary_byte_col, ctx.tab_size);
+                let w = text_area.width as usize;
+                if vcol < ctx.pane.scroll_col {
+                    ctx.pane.scroll_col = vcol;
+                } else if vcol >= ctx.pane.scroll_col + w {
+                    ctx.pane.scroll_col = vcol + 1 - w;
+                }
+            }
+        } else if ctx.soft_wrap {
+            ctx.pane.scroll_col = 0;
+        }
     }
 
     // Bracket match for primary cursor

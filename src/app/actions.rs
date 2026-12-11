@@ -64,13 +64,8 @@ impl App {
         }
     }
 
-    pub fn save_active_buffer(&mut self) {
-        let bid = self.active_buffer_id();
+    pub fn finish_save_buffer(&mut self, bid: usize, dest: PathBuf) {
         let Some(idx) = self.buffers.iter().position(|b| b.id == bid) else {
-            return;
-        };
-        let Some(dest) = self.buffers[idx].path.clone() else {
-            self.status_message = Some("Untitled buffer: pass a filename to save".into());
             return;
         };
         match self.buffers[idx].save_to(&dest) {
@@ -86,6 +81,68 @@ impl App {
                 self.status_message = Some(format!("Save error: {}", e));
             }
         }
+    }
+
+    pub fn save_active_buffer_now(&mut self) {
+        let bid = self.active_buffer_id();
+        let Some(idx) = self.buffers.iter().position(|b| b.id == bid) else {
+            return;
+        };
+        let Some(dest) = self.buffers[idx].path.clone() else {
+            self.status_message = Some("Untitled buffer: pass a filename to save".into());
+            return;
+        };
+        self.finish_save_buffer(bid, dest);
+    }
+
+    pub fn save_active_buffer(&mut self) {
+        let bid = self.active_buffer_id();
+        let Some(idx) = self.buffers.iter().position(|b| b.id == bid) else {
+            return;
+        };
+        let Some(dest) = self.buffers[idx].path.clone() else {
+            self.status_message = Some("Untitled buffer: pass a filename to save".into());
+            return;
+        };
+        if self.config.format_on_save && !self.buffers[idx].is_large_file {
+            if let Some(lang) = LanguageId::from_path(&dest) {
+                if self.lsp.has_server(lang.lsp_id()) {
+                    let text = self.buffers[idx].full_text();
+                    self.lsp.did_change(lang.lsp_id(), &dest, &text);
+                    self.lsp.request_formatting(
+                        lang.lsp_id(),
+                        &dest,
+                        self.config.tab_size,
+                        self.config.insert_spaces,
+                    );
+                    self.pending_save_after_format = Some((
+                        bid,
+                        dest,
+                        std::time::Instant::now() + std::time::Duration::from_millis(250),
+                    ));
+                    return;
+                }
+            }
+        }
+        self.finish_save_buffer(bid, dest);
+    }
+
+    pub fn toggle_markdown_preview(&mut self) {
+        let is_md = crate::ui::markdown_preview::is_markdown_path(
+            self.active_buffer_mut().path.as_deref(),
+        );
+        if !is_md {
+            self.markdown_preview = false;
+            self.status_message = Some("Markdown preview is only available for .md files".into());
+            return;
+        }
+        self.markdown_preview = !self.markdown_preview;
+        self.md_preview_scroll = 0;
+        self.status_message = Some(if self.markdown_preview {
+            "Markdown preview: ON (Ctrl+Shift+V / Esc to edit)".into()
+        } else {
+            "Markdown preview: OFF".into()
+        });
     }
 
     pub fn switch_tab(&mut self, delta: isize) {
@@ -149,6 +206,28 @@ impl App {
         let tab_size = self.config.tab_size;
         let insert_spaces = self.config.insert_spaces;
         let auto_indent = self.config.auto_indent;
+        if auto_indent && self.active_buffer_mut().is_between_empty_brackets() {
+            let b = self.active_buffer_mut();
+            let pos = b.cursors.primary().pos;
+            let ls = b.line_start_at(pos);
+            let line_prefix = b.slice_string(ls, pos);
+            let outer_indent: String = line_prefix
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            let unit = if insert_spaces {
+                " ".repeat(tab_size)
+            } else {
+                "\t".to_string()
+            };
+            let inner_indent = format!("{}{}", outer_indent, unit);
+            let inserted = format!("\n{}\n{}", inner_indent, outer_indent);
+            b.insert_text_at_cursors(&inserted);
+            let target = pos + 1 + inner_indent.len();
+            b.cursors.primary_mut().move_to(target, false);
+            self.notify_active_buffer_changed();
+            return;
+        }
         let text = if auto_indent {
             let b = self.active_buffer_mut();
             let pos = b.cursors.primary().pos;
@@ -325,7 +404,7 @@ impl App {
             (b.path.clone(), b.is_dirty())
         };
         if active_path.is_some() && is_dirty {
-            self.save_active_buffer();
+            self.save_active_buffer_now();
         }
         let tasks = crate::services::tasks::load_tasks();
         let Some(task) = tasks.get(index).or_else(|| tasks.first()) else {
@@ -486,6 +565,7 @@ impl App {
             }
             "toggle_terminal" => self.toggle_terminal(),
             "run_task" => self.run_task(0),
+            "toggle_md_preview" => self.toggle_markdown_preview(),
             "toggle_wrap" => {
                 self.config.soft_wrap = !self.config.soft_wrap;
                 self.status_message = Some(if self.config.soft_wrap {

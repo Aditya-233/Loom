@@ -94,14 +94,24 @@ impl App {
                     self.pending_completion_at = None;
                     if let Some(comp) = self.completion_popup.take() {
                         if let Some(item) = comp.items.get(comp.selected) {
+                            let b = self.active_buffer_mut();
+                            let pos = b.cursors.primary().pos;
+                            let word_bounds = b.word_bounds_at(pos);
+                            let after_pos = word_bounds.map_or(pos, |(_, we)| we);
+                            let next_is_paren = after_pos < b.byte_len()
+                                && b.slice_bytes(after_pos, after_pos + 1) == b"(";
                             let (expanded, cursor_rel) = if item.is_snippet {
                                 expand_snippet(&item.insert_text)
+                            } else if matches!(item.kind, Some(2 | 3 | 4))
+                                && !item.insert_text.contains('(')
+                                && !next_is_paren
+                            {
+                                let len = item.insert_text.len();
+                                (format!("{}()", item.insert_text), len + 1)
                             } else {
                                 (item.insert_text.clone(), item.insert_text.len())
                             };
-                            let b = self.active_buffer_mut();
-                            let pos = b.cursors.primary().pos;
-                            if let Some((ws, we)) = b.word_bounds_at(pos) {
+                            if let Some((ws, we)) = word_bounds {
                                 b.apply_edits(vec![(ws, we, expanded)]);
                                 b.cursors.collapse_to_primary();
                                 b.cursors.primary_mut().pos = ws + cursor_rel;
@@ -152,6 +162,7 @@ impl App {
             if (ctrl && shift && key.code == KeyCode::Char('d'))
                 || (ctrl && key.code == KeyCode::Char('D'))
             {
+                self.terminal = None;
                 self.terminal_open = false;
                 self.focus = Focus::Editor;
                 return;
@@ -195,6 +206,59 @@ impl App {
             return;
         }
 
+        // 4b. Markdown preview navigation when active on a .md file
+        let in_md_preview = self.markdown_preview
+            && crate::ui::markdown_preview::is_markdown_path(
+                self.active_buffer_mut().path.as_deref(),
+            );
+        if in_md_preview {
+            match key.code {
+                KeyCode::Esc => {
+                    self.markdown_preview = false;
+                    return;
+                }
+                KeyCode::Char('V') if ctrl => {
+                    self.toggle_markdown_preview();
+                    return;
+                }
+                KeyCode::Char('v') if ctrl && shift => {
+                    self.toggle_markdown_preview();
+                    return;
+                }
+                KeyCode::Char('m') if alt => {
+                    self.toggle_markdown_preview();
+                    return;
+                }
+                KeyCode::Up => {
+                    self.md_preview_scroll = self.md_preview_scroll.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.md_preview_scroll = (self.md_preview_scroll + 1)
+                        .min(self.last_layout.md_preview_max_scroll);
+                    return;
+                }
+                KeyCode::PageUp => {
+                    self.md_preview_scroll = self.md_preview_scroll.saturating_sub(15);
+                    return;
+                }
+                KeyCode::PageDown => {
+                    self.md_preview_scroll = (self.md_preview_scroll + 15)
+                        .min(self.last_layout.md_preview_max_scroll);
+                    return;
+                }
+                KeyCode::Home => {
+                    self.md_preview_scroll = 0;
+                    return;
+                }
+                KeyCode::End => {
+                    self.md_preview_scroll = self.last_layout.md_preview_max_scroll;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // 5. Editor CUA / VS Code keybindings
         match key.code {
             KeyCode::Char('s') if ctrl => self.save_active_buffer(),
@@ -227,10 +291,12 @@ impl App {
             }
             KeyCode::Char('g') if ctrl => self.open_quick_open(":"),
             KeyCode::Char('D') if ctrl => {
+                self.terminal = None;
                 self.terminal_open = false;
                 self.focus = Focus::Editor;
             }
             KeyCode::Char('d') if ctrl && shift => {
+                self.terminal = None;
                 self.terminal_open = false;
                 self.focus = Focus::Editor;
             }
@@ -250,6 +316,9 @@ impl App {
             }
             KeyCode::Char('c') if ctrl => self.copy_selection(),
             KeyCode::Char('x') if ctrl => self.cut_selection(),
+            KeyCode::Char('V') if ctrl => self.toggle_markdown_preview(),
+            KeyCode::Char('v') if ctrl && shift => self.toggle_markdown_preview(),
+            KeyCode::Char('m') if alt => self.toggle_markdown_preview(),
             KeyCode::Char('v') if ctrl => self.paste_clipboard(),
             KeyCode::Char('a') if ctrl => {
                 let b = self.active_buffer_mut();
@@ -331,9 +400,7 @@ impl App {
                 self.notify_active_buffer_changed();
             }
             KeyCode::Char(c) if !ctrl && !alt => {
-                let mut s = [0u8; 4];
-                let str_val = c.encode_utf8(&mut s);
-                self.active_buffer_mut().insert_text_at_cursors(str_val);
+                self.active_buffer_mut().insert_char_with_autoclose(c);
                 self.notify_active_buffer_changed();
                 if c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '>' | '/') {
                     self.schedule_auto_completion();
@@ -612,7 +679,13 @@ impl App {
                 self.hover_text = None;
                 self.hover_anchor_screen = None;
                 self.hover_scroll = 0;
-                if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
+                if self.markdown_preview
+                    && crate::ui::markdown_preview::is_markdown_path(
+                        self.active_buffer_mut().path.as_deref(),
+                    )
+                {
+                    self.md_preview_scroll = self.md_preview_scroll.saturating_sub(3);
+                } else if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
                     pane.scroll_line = pane.scroll_line.saturating_sub(3);
                 }
             }
@@ -636,9 +709,18 @@ impl App {
                 self.hover_text = None;
                 self.hover_anchor_screen = None;
                 self.hover_scroll = 0;
-                let max_line = self.active_buffer_mut().line_count().saturating_sub(1);
-                if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
-                    pane.scroll_line = (pane.scroll_line + 3).min(max_line);
+                if self.markdown_preview
+                    && crate::ui::markdown_preview::is_markdown_path(
+                        self.active_buffer_mut().path.as_deref(),
+                    )
+                {
+                    self.md_preview_scroll =
+                        (self.md_preview_scroll + 3).min(layout.md_preview_max_scroll);
+                } else {
+                    let max_line = self.active_buffer_mut().line_count().saturating_sub(1);
+                    if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
+                        pane.scroll_line = (pane.scroll_line + 3).min(max_line);
+                    }
                 }
             }
             _ => {}

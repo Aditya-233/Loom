@@ -14,6 +14,7 @@ pub struct EmbeddedTerminal {
     pub cols: u16,
     pub scrollback: usize,
     dirty: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
 }
 
 impl EmbeddedTerminal {
@@ -53,12 +54,18 @@ impl EmbeddedTerminal {
         let parser_clone = Arc::clone(&parser);
         let dirty = Arc::new(AtomicBool::new(true));
         let dirty_clone = Arc::clone(&dirty);
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_clone = Arc::clone(&exited);
 
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        exited_clone.store(true, Ordering::Relaxed);
+                        dirty_clone.store(true, Ordering::Relaxed);
+                        break;
+                    }
                     Ok(n) => {
                         if let Ok(mut p) = parser_clone.lock() {
                             p.process(&buf[..n]);
@@ -77,6 +84,7 @@ impl EmbeddedTerminal {
             cols,
             scrollback: 0,
             dirty,
+            exited,
         })
     }
 
@@ -102,6 +110,10 @@ impl EmbeddedTerminal {
 
     pub fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::Relaxed)
     }
 
 

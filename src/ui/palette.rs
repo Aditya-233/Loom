@@ -40,6 +40,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("toggle_sidebar", "View: Toggle File Explorer", "Ctrl+B"),
     ("toggle_terminal", "View: Toggle Embedded Terminal", "Ctrl+`"),
     ("toggle_wrap", "View: Toggle Soft Word Wrap", "Alt+Z"),
+    ("toggle_md_preview", "View: Toggle Markdown Preview", "Ctrl+Shift+V"),
     ("split_h", "View: Split Horizontally", "Ctrl+\\"),
     ("split_v", "View: Split Vertically", "Ctrl+Shift+\\"),
     ("close_split", "View: Close Active Split", "Ctrl+K W"),

@@ -402,6 +402,9 @@ impl TextBuffer {
     }
 
     pub fn line_at_index(&mut self, line_idx: usize) -> Option<(usize, usize, String)> {
+        if line_idx >= self.line_count() {
+            return None;
+        }
         let start = self.line_to_byte(line_idx);
         if start > self.byte_len()
             || (line_idx > 0 && start == self.byte_len() && !self.ends_with_newline())
@@ -521,7 +524,19 @@ impl TextBuffer {
                 Some((s, e))
             } else if c.pos > 0 {
                 let prev = self.prev_char_boundary(c.pos);
-                Some((prev, c.pos))
+                let mut end = c.pos;
+                if end < self.byte_len() {
+                    let before = self.slice_bytes(prev, c.pos);
+                    let next_end = self.next_char_boundary(c.pos);
+                    let after = self.slice_bytes(c.pos, next_end);
+                    if before.len() == 1
+                        && after.len() == 1
+                        && closing_pair_for(before[0] as char) == Some(after[0] as char)
+                    {
+                        end = next_end;
+                    }
+                }
+                Some((prev, end))
             } else {
                 None
             };
@@ -597,7 +612,7 @@ impl TextBuffer {
             let range = if let Some((s, e)) = c.selection() {
                 Some((s, e))
             } else if c.pos > 0 {
-                let target = self.word_left(c.pos);
+                let target = self.word_left_for_delete(c.pos);
                 let s = if target == c.pos {
                     self.prev_char_boundary(c.pos)
                 } else {
@@ -896,6 +911,132 @@ impl TextBuffer {
         pos + i
     }
 
+    /// Insert a typed character with Zed/VS Code-style auto-closing pairs and skip-over.
+    pub fn insert_char_with_autoclose(&mut self, ch: char) {
+        if self.read_only {
+            return;
+        }
+        // Only apply smart auto-close on single cursor for clean undo/cursor placement
+        if self.cursors.cursors.len() == 1 {
+            let c = *self.cursors.primary();
+            // 1. Wrap selection if typing an opening bracket or quote
+            if let Some((s, e)) = c.selection() {
+                if let Some(close) = closing_pair_for(ch) {
+                    let selected = self.slice_string(s, e);
+                    let wrapped = format!("{}{}{}", ch, selected, close);
+                    self.apply_edits(vec![(s, e, wrapped)]);
+                    let p = self.cursors.primary_mut();
+                    p.anchor = Some(s + ch.len_utf8());
+                    p.pos = s + ch.len_utf8() + selected.len();
+                    return;
+                }
+            } else {
+                let pos = c.pos;
+                let total = self.byte_len();
+                let next_char = if pos < total {
+                    let ne = self.next_char_boundary(pos);
+                    self.slice_string(pos, ne).chars().next()
+                } else {
+                    None
+                };
+                let prev_char = if pos > 0 {
+                    let ps = self.prev_char_boundary(pos);
+                    self.slice_string(ps, pos).chars().next()
+                } else {
+                    None
+                };
+
+                // 2. Skip over matching closing bracket or quote already right after cursor
+                if is_closing_pair_char(ch) && next_char == Some(ch) {
+                    let ne = self.next_char_boundary(pos);
+                    self.cursors.primary_mut().move_to(ne, false);
+                    return;
+                }
+
+                // 3. Auto-close opening bracket or quote
+                if let Some(close) = closing_pair_for(ch) {
+                    let is_quote = matches!(ch, '"' | '\'' | '`');
+                    let prev_is_word = prev_char.map_or(false, |pc| pc.is_alphanumeric() || pc == '_');
+                    let next_is_word = next_char.map_or(false, |nc| nc.is_alphanumeric() || nc == '_');
+                    // For quotes: don't auto-close mid-word (e.g. don't, it's) or before a word
+                    // For brackets: don't auto-close right before an identifier char
+                    let should_close = if is_quote {
+                        !prev_is_word && !next_is_word && prev_char != Some('\\')
+                    } else {
+                        !next_is_word
+                    };
+                    if should_close {
+                        let pair = format!("{}{}", ch, close);
+                        self.insert_text_at_cursors(&pair);
+                        let target = pos + ch.len_utf8();
+                        self.cursors.primary_mut().move_to(target, false);
+                        return;
+                    }
+                }
+            }
+        }
+        let mut s = [0u8; 4];
+        self.insert_text_at_cursors(ch.encode_utf8(&mut s));
+    }
+
+    /// Returns true if cursor sits directly between an empty `{|}`, `(|)`, or `[|]` pair.
+    pub fn is_between_empty_brackets(&mut self) -> bool {
+        if self.cursors.cursors.len() != 1 {
+            return false;
+        }
+        let c = *self.cursors.primary();
+        if c.selection().is_some() || c.pos == 0 || c.pos >= self.byte_len() {
+            return false;
+        }
+        let before = self.slice_bytes(c.pos - 1, c.pos);
+        let after = self.slice_bytes(c.pos, c.pos + 1);
+        matches!(
+            (before.first().copied(), after.first().copied()),
+            (Some(b'{'), Some(b'}')) | (Some(b'('), Some(b')')) | (Some(b'['), Some(b']'))
+        )
+    }
+
+    /// Zed-style Ctrl+Backspace target: never jumps across multiple lines.
+    /// - At col 0: deletes only the preceding newline (`\n` or `\r\n`).
+    /// - On leading whitespace: deletes back to col 0 on the current line.
+    /// - Otherwise: deletes trailing horizontal spaces + one word or punctuation run on this line.
+    pub fn word_left_for_delete(&mut self, pos: usize) -> usize {
+        if pos == 0 {
+            return 0;
+        }
+        let line_start = self.line_start_at(pos);
+        if pos == line_start {
+            // At column 0: delete only the preceding newline
+            if pos >= 2 && self.slice_bytes(pos - 2, pos) == b"\r\n" {
+                return pos - 2;
+            }
+            return pos - 1;
+        }
+        let prefix = self.slice_bytes(line_start, pos);
+        if prefix.iter().all(|&b| b == b' ' || b == b'\t') {
+            return line_start;
+        }
+        let mut i = prefix.len();
+        while i > 0 && matches!(prefix[i - 1], b' ' | b'\t') {
+            i -= 1;
+        }
+        if i > 0 {
+            if is_word_byte(prefix[i - 1]) {
+                while i > 0 && is_word_byte(prefix[i - 1]) {
+                    i -= 1;
+                }
+            } else {
+                while i > 0
+                    && !is_word_byte(prefix[i - 1])
+                    && !matches!(prefix[i - 1], b' ' | b'\t')
+                {
+                    i -= 1;
+                }
+            }
+        }
+        line_start + i
+    }
+
     pub fn word_left(&mut self, pos: usize) -> usize {
         if pos == 0 {
             return 0;
@@ -1015,6 +1156,22 @@ impl TextBuffer {
     }
 }
 
+fn closing_pair_for(ch: char) -> Option<char> {
+    match ch {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '`' => Some('`'),
+        _ => None,
+    }
+}
+
+fn is_closing_pair_char(ch: char) -> bool {
+    matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`')
+}
+
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -1111,12 +1268,59 @@ mod tests {
         buf.delete_word_backward_at_cursors();
         assert_eq!(buf.full_text(), "vector<int> ");
         buf.delete_word_backward_at_cursors();
-        assert_eq!(buf.full_text(), "vector<");
+        assert_eq!(buf.full_text(), "vector<int");
         assert!(buf.undo());
         assert_eq!(buf.full_text(), "vector<int> ");
         buf.cursors.primary_mut().move_to(0, false);
         buf.delete_word_forward_at_cursors();
         assert_eq!(buf.full_text(), "int> ");
+    }
+
+    #[test]
+    fn zed_ctrl_backspace_never_jumps_lines() {
+        let mut buf = TextBuffer::from_string(1, "    foo();\n\n    ".into());
+        let end = buf.byte_len();
+        buf.cursors.primary_mut().move_to(end, false);
+        // Deletes only leading spaces on current line, NOT jumping up to foo()
+        buf.delete_word_backward_at_cursors();
+        assert_eq!(buf.full_text(), "    foo();\n\n");
+        // At col 0: deletes only a single newline
+        buf.delete_word_backward_at_cursors();
+        assert_eq!(buf.full_text(), "    foo();\n");
+    }
+
+    #[test]
+    fn line_at_index_returns_none_past_eof_with_trailing_newline() {
+        let mut buf = TextBuffer::from_string(1, "a\nb\n".into());
+        assert_eq!(buf.line_count(), 3);
+        assert!(buf.line_at_index(0).is_some());
+        assert!(buf.line_at_index(1).is_some());
+        assert!(buf.line_at_index(2).is_some());
+        assert!(buf.line_at_index(3).is_none());
+        assert!(buf.line_at_index(30).is_none());
+    }
+
+    #[test]
+    fn autoclose_brackets_quotes_skipover_and_backspace() {
+        let mut buf = TextBuffer::empty(1);
+        buf.insert_char_with_autoclose('(');
+        assert_eq!(buf.full_text(), "()");
+        assert_eq!(buf.cursors.primary().pos, 1);
+        // Skip over closing ')'
+        buf.insert_char_with_autoclose(')');
+        assert_eq!(buf.full_text(), "()");
+        assert_eq!(buf.cursors.primary().pos, 2);
+        // Backspace inside empty pair deletes both
+        buf.insert_char_with_autoclose('"');
+        assert_eq!(buf.full_text(), "()\"\"");
+        assert_eq!(buf.cursors.primary().pos, 3);
+        buf.backspace_at_cursors();
+        assert_eq!(buf.full_text(), "()");
+        // Don't auto-close apostrophe after word char
+        let mut buf2 = TextBuffer::from_string(2, "don".into());
+        buf2.cursors.primary_mut().move_to(3, false);
+        buf2.insert_char_with_autoclose('\'');
+        assert_eq!(buf2.full_text(), "don'");
     }
 
     #[test]
