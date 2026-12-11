@@ -18,6 +18,34 @@ cargo build --release
 ./target/release/loom [FILES...]
 ```
 
+## Arch Linux (Pacman)
+
+Loom is published as a binary Pacman package from this repository (same setup
+as `Aditya-233/helium`): GitHub Actions builds the package with `makepkg` in an
+Arch Linux container, updates the repository database with `repo-add`, and
+publishes it to the rolling `repo` GitHub release.
+
+Add the following to your `/etc/pacman.conf` (e.g. at the end of the file):
+
+```ini
+[custom-loom]
+SigLevel = Optional TrustAll
+Server = https://github.com/Aditya-233/Loom/releases/download/repo
+```
+
+Then update pacman databases and install:
+
+```bash
+sudo pacman -Syu
+sudo pacman -S loom
+```
+
+Releasing a new version: bump `pkgver` in the `PKGBUILD`, tag the release
+(`git tag v<version>`), download the GitHub archive tarball for that tag,
+update `sha256sums` in the `PKGBUILD` (or run `updpkgsums`), regenerate
+`.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`), and push to `main`. The
+workflow rebuilds the package and republishes the `repo` release.
+
 ## Keybindings (CUA / VS Code)
 
 | Shortcut | Action |

@@ -1,0 +1,118 @@
+name: Build Loom Pacman Package & Update Repo
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'PKGBUILD'
+      - '.SRCINFO'
+      - '.github/workflows/pacman.yml'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Force rebuild even if version matches'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-build:
+    name: Build Package & Update Repo DB
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check Existing Package Version in Release
+        id: check_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PKGVER=$(grep -E '^[[:space:]]*pkgver=' PKGBUILD | head -n1 | cut -d= -f2 | tr -d "'\" ")
+          PKGREL=$(grep -E '^[[:space:]]*pkgrel=' PKGBUILD | head -n1 | cut -d= -f2 | tr -d "'\" ")
+          TARGET_PKG="loom-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst"
+          echo "pkgver=${PKGVER}" >> $GITHUB_OUTPUT
+          echo "pkgrel=${PKGREL}" >> $GITHUB_OUTPUT
+          echo "target_pkg=${TARGET_PKG}" >> $GITHUB_OUTPUT
+
+          EXISTS="false"
+          if gh release view repo -R "${{ github.repository }}" >/dev/null 2>&1; then
+            if gh release view repo -R "${{ github.repository }}" --json assets -q ".assets[].name" | grep -qx "${TARGET_PKG}"; then
+              EXISTS="true"
+            fi
+          fi
+          echo "exists=${EXISTS}" >> $GITHUB_OUTPUT
+          echo "Target package: ${TARGET_PKG}"
+          echo "Package exists in release: ${EXISTS}"
+
+      - name: Build Arch Linux Package & Update Repo DB
+        if: ${{ inputs.force_build == true || steps.check_release.outputs.exists != 'true' || github.event_name == 'push' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ARCH_REPO="${GITHUB_WORKSPACE}/arch_repo"
+          BUILD_DIR="${GITHUB_WORKSPACE}/build_dir"
+          mkdir -p "${ARCH_REPO}" "${BUILD_DIR}"
+
+          # Copy PKGBUILD into build directory (sources are downloaded by makepkg)
+          cp -a PKGBUILD "${BUILD_DIR}/"
+
+          # Pull existing repo DB from release if present
+          cd "${ARCH_REPO}"
+          if gh release view repo -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release download repo -R "${{ github.repository }}" -p "custom-loom.db.tar.gz" -p "custom-loom.files.tar.gz" 2>/dev/null || true
+          fi
+
+          # Run official makepkg in Arch Linux container
+          docker run --rm \
+            -v "${BUILD_DIR}":/build \
+            -v "${ARCH_REPO}":/repo \
+            -w /build \
+            archlinux:latest bash -c '
+              set -euxo pipefail
+
+              # Upgrade keyring and install core packaging utilities + Rust toolchain
+              pacman -Sy --noconfirm archlinux-keyring
+              pacman -S --noconfirm --needed base-devel git sudo pacman-contrib cargo
+
+              # Set up unprivileged user for makepkg (makepkg refuses to run as root)
+              useradd -m -s /bin/bash builder
+              echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+              chmod 0440 /etc/sudoers.d/builder
+              chown -R builder:builder /build /repo
+
+              # Run makepkg: downloads the tagged source tarball, verifies SHA256, builds with Cargo
+              su builder -c "makepkg -s --noconfirm --clean"
+
+              # Move built package to repo directory
+              cp -f /build/loom-*.pkg.tar.zst /repo/
+              chown -R root:root /repo
+
+              # Update Pacman database
+              cd /repo
+              PKG_FILE=$(ls loom-*.pkg.tar.zst | sort -V | tail -n 1)
+              repo-remove custom-loom.db.tar.gz loom || true
+              repo-add -R custom-loom.db.tar.gz "${PKG_FILE}"
+
+              rm -f custom-loom.db custom-loom.files
+              cp -f custom-loom.db.tar.gz custom-loom.db
+              cp -f custom-loom.files.tar.gz custom-loom.files
+            '
+
+          # Publish to GitHub Release (rolling "repo" release served as the Pacman repo)
+          cd "${ARCH_REPO}"
+          echo "Publishing repository assets:"
+          ls -la
+          if gh release view repo -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload repo * -R "${{ github.repository }}" --clobber
+          else
+            gh release create repo * -R "${{ github.repository }}" \
+              --title "Loom Arch Linux Repository" \
+              --notes "Automated Pacman repository for Loom. Add [custom-loom] (Server = https://github.com/Aditya-233/Loom/releases/download/repo, SigLevel = Optional TrustAll) to /etc/pacman.conf to receive automated updates on 'pacman -Syu'."
+          fi
