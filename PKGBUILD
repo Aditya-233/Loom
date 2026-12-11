@@ -13,7 +13,7 @@ makedepends=('cargo')
 # !debug: no -debug split package (the Cargo release profile already strips).
 options=('!lto' '!debug')
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Aditya-233/Loom/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('ebaf300d57bc5d4df98d00064b8fa924af584a3c0c8af871d210b8ae84a938dd')
 
 build() {
 	cd "Loom-${pkgver}"
