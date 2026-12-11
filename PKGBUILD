@@ -8,6 +8,9 @@ url="https://github.com/Aditya-233/Loom"
 license=('MIT')
 depends=('gcc-libs')
 makedepends=('cargo')
+# Arch's makepkg LTO flags (-flto=auto) break the C objects compiled by the
+# cc crate (tree-sitter parsers) when Rust links with ThinLTO/lld.
+options=('!lto')
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Aditya-233/Loom/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('9e32124204f2233e5686c730ef9dc673cf1aac6fc2a51fb73a1b2f3474869e91')
 
