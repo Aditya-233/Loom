@@ -48,6 +48,7 @@ pub struct Theme {
     pub syn_comment: Color,
     pub syn_function: Color,
     pub syn_type: Color,
+    pub syn_type_builtin: Color,
     pub syn_number: Color,
     pub syn_operator: Color,
     pub syn_property: Color,
@@ -55,6 +56,8 @@ pub struct Theme {
     pub syn_tag: Color,
     pub syn_attribute: Color,
     pub syn_punctuation: Color,
+    pub syn_variable_special: Color,
+    pub syn_parameter: Color,
 }
 
 impl Theme {
@@ -119,14 +122,17 @@ impl Theme {
             syn_string: Color::Rgb(158, 206, 106),
             syn_comment: Color::Rgb(86, 95, 137),
             syn_function: Color::Rgb(122, 162, 247),
-            syn_type: Color::Rgb(42, 195, 222),
+            syn_type: Color::Rgb(115, 218, 202),
+            syn_type_builtin: Color::Rgb(42, 195, 222),
             syn_number: Color::Rgb(255, 158, 100),
             syn_operator: Color::Rgb(137, 221, 255),
             syn_property: Color::Rgb(115, 218, 202),
             syn_constant: Color::Rgb(255, 158, 100),
             syn_tag: Color::Rgb(247, 118, 142),
             syn_attribute: Color::Rgb(187, 154, 247),
-            syn_punctuation: Color::Rgb(137, 221, 255),
+            syn_punctuation: Color::Rgb(138, 148, 184),
+            syn_variable_special: Color::Rgb(247, 118, 142),
+            syn_parameter: Color::Rgb(224, 175, 104),
         }
     }
 
@@ -173,6 +179,7 @@ impl Theme {
             syn_comment: Color::Rgb(106, 153, 85),
             syn_function: Color::Rgb(220, 220, 170),
             syn_type: Color::Rgb(78, 201, 176),
+            syn_type_builtin: Color::Rgb(86, 156, 214),
             syn_number: Color::Rgb(181, 206, 168),
             syn_operator: Color::Rgb(212, 212, 212),
             syn_property: Color::Rgb(156, 220, 254),
@@ -180,6 +187,8 @@ impl Theme {
             syn_tag: Color::Rgb(86, 156, 214),
             syn_attribute: Color::Rgb(156, 220, 254),
             syn_punctuation: Color::Rgb(180, 180, 180),
+            syn_variable_special: Color::Rgb(86, 156, 214),
+            syn_parameter: Color::Rgb(156, 220, 254),
         }
     }
 
@@ -226,6 +235,7 @@ impl Theme {
             syn_comment: Color::Rgb(110, 119, 129),
             syn_function: Color::Rgb(130, 80, 223),
             syn_type: Color::Rgb(149, 56, 0),
+            syn_type_builtin: Color::Rgb(207, 34, 46),
             syn_number: Color::Rgb(5, 80, 174),
             syn_operator: Color::Rgb(36, 41, 47),
             syn_property: Color::Rgb(5, 80, 174),
@@ -233,6 +243,8 @@ impl Theme {
             syn_tag: Color::Rgb(17, 99, 41),
             syn_attribute: Color::Rgb(130, 80, 223),
             syn_punctuation: Color::Rgb(87, 96, 106),
+            syn_variable_special: Color::Rgb(207, 34, 46),
+            syn_parameter: Color::Rgb(149, 56, 0),
         }
     }
 
@@ -278,7 +290,8 @@ impl Theme {
             syn_string: Color::Green,
             syn_comment: Color::DarkGray,
             syn_function: Color::Blue,
-            syn_type: Color::Cyan,
+            syn_type: Color::Green,
+            syn_type_builtin: Color::Cyan,
             syn_number: Color::Yellow,
             syn_operator: Color::Cyan,
             syn_property: Color::Cyan,
@@ -286,6 +299,8 @@ impl Theme {
             syn_tag: Color::Red,
             syn_attribute: Color::Magenta,
             syn_punctuation: Color::Gray,
+            syn_variable_special: Color::Red,
+            syn_parameter: Color::Yellow,
         }
     }
 }

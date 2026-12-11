@@ -8,42 +8,89 @@ use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter}
 
 pub const HIGHLIGHT_NAMES: &[&str] = &[
     "attribute",
+    "attribute.builtin",
+    "attribute.jsx",
+    "attribute.special",
+    "boolean",
     "charset",
     "comment",
+    "concept",
     "constant",
     "constant.builtin",
+    "constant.macro",
     "constructor",
     "delimiter",
     "embedded",
     "escape",
     "function",
     "function.builtin",
+    "function.call",
+    "function.decorator",
+    "function.decorator.call",
+    "function.definition",
+    "function.kwargs",
     "function.method",
+    "function.method.call",
+    "function.method.constructor",
     "function.special",
     "import",
     "keyframes",
     "keyword",
+    "keyword.control",
+    "keyword.declaration",
+    "keyword.definition",
+    "keyword.import",
+    "keyword.operator",
+    "keyword.operator.regex",
+    "keyword.preproc",
     "label",
     "media",
+    "module",
     "namespace",
     "number",
     "operator",
+    "operator.spaceship",
+    "preproc",
     "property",
+    "property.json_key",
+    "property.name",
     "punctuation",
     "punctuation.bracket",
+    "punctuation.bracket.html",
+    "punctuation.bracket.jsx",
     "punctuation.delimiter",
+    "punctuation.delimiter.html",
+    "punctuation.delimiter.jsx",
     "punctuation.special",
+    "selector.class",
+    "selector.id",
+    "selector.pseudo",
     "string",
+    "string.doc",
+    "string.escape",
+    "string.regex",
     "string.special",
     "string.special.key",
     "supports",
     "tag",
+    "tag.component.jsx",
+    "tag.doctype",
     "tag.error",
+    "tag.jsx",
+    "text.jsx",
     "type",
     "type.builtin",
+    "type.class",
+    "type.class.builtin",
+    "type.class.call",
+    "type.class.definition",
+    "type.class.inheritance",
+    "type.name",
+    "type.unit",
     "variable",
     "variable.builtin",
     "variable.parameter",
+    "variable.special",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -198,159 +245,154 @@ impl SyntaxEngine {
 
     pub fn color_for_token(token_idx: usize, theme: &Theme) -> Color {
         match HIGHLIGHT_NAMES.get(token_idx).copied().unwrap_or("") {
-            "keyword" | "charset" | "import" | "keyframes" | "media" | "namespace" | "supports"
-            | "function.special" => theme.syn_keyword,
-            "string" | "string.special" | "escape" => theme.syn_string,
-            "string.special.key" | "property" => theme.syn_property,
+            "keyword"
+            | "keyword.control"
+            | "keyword.declaration"
+            | "keyword.definition"
+            | "keyword.import"
+            | "keyword.operator"
+            | "keyword.preproc"
+            | "preproc"
+            | "charset"
+            | "import"
+            | "keyframes"
+            | "media"
+            | "supports"
+            | "function.special"
+            | "tag.doctype" => theme.syn_keyword,
+            "string" | "string.doc" | "string.special" => theme.syn_string,
+            "string.escape" | "escape" | "string.regex" | "keyword.operator.regex" => {
+                theme.syn_variable_special
+            }
+            "string.special.key" | "property" | "property.json_key" | "property.name" => {
+                theme.syn_property
+            }
             "comment" => theme.syn_comment,
-            "function" | "function.builtin" | "function.method" => theme.syn_function,
-            "type" | "type.builtin" | "constructor" => theme.syn_type,
+            "function"
+            | "function.builtin"
+            | "function.call"
+            | "function.decorator"
+            | "function.decorator.call"
+            | "function.definition"
+            | "function.method"
+            | "function.method.call"
+            | "function.method.constructor" => theme.syn_function,
+            "type.builtin" | "type.class.builtin" | "type.unit" => theme.syn_type_builtin,
+            "type"
+            | "type.class"
+            | "type.class.call"
+            | "type.class.definition"
+            | "type.class.inheritance"
+            | "type.name"
+            | "constructor"
+            | "concept"
+            | "namespace"
+            | "module"
+            | "tag.component.jsx" => theme.syn_type,
             "number" => theme.syn_number,
-            "operator" => theme.syn_operator,
-            "constant" | "constant.builtin" | "label" => theme.syn_constant,
-            "tag" | "tag.error" => theme.syn_tag,
-            "attribute" => theme.syn_attribute,
-            "punctuation" | "punctuation.bracket" | "punctuation.delimiter"
-            | "punctuation.special" | "delimiter" => theme.syn_punctuation,
-            "variable.builtin" => theme.syn_constant,
+            "operator" | "operator.spaceship" => theme.syn_operator,
+            "boolean" | "constant" | "constant.builtin" | "constant.macro" | "label" => {
+                theme.syn_constant
+            }
+            "tag" | "tag.jsx" | "tag.error" | "selector.id" => theme.syn_tag,
+            "attribute"
+            | "attribute.builtin"
+            | "attribute.jsx"
+            | "attribute.special"
+            | "selector.class"
+            | "selector.pseudo" => theme.syn_attribute,
+            "punctuation"
+            | "punctuation.bracket"
+            | "punctuation.bracket.html"
+            | "punctuation.bracket.jsx"
+            | "punctuation.delimiter"
+            | "punctuation.delimiter.html"
+            | "punctuation.delimiter.jsx"
+            | "punctuation.special"
+            | "delimiter" => theme.syn_punctuation,
+            "variable.builtin" | "variable.special" => theme.syn_variable_special,
+            "variable.parameter" | "function.kwargs" => theme.syn_parameter,
             _ => theme.fg,
         }
     }
 }
 
+fn try_config(
+    lang: tree_sitter::Language,
+    name: &str,
+    zed_query: &str,
+    fallback_query: &str,
+) -> Option<HighlightConfiguration> {
+    HighlightConfiguration::new(lang.clone(), name, zed_query, "", "")
+        .or_else(|e| {
+            #[cfg(test)]
+            eprintln!("Zed query fallback for {}: {:?}", name, e);
+            let _ = e;
+            HighlightConfiguration::new(lang, name, fallback_query, "", "")
+        })
+        .ok()
+}
+
 fn build_config(lang: LanguageId) -> Option<HighlightConfiguration> {
     match lang {
-        LanguageId::C => {
-            const C_EXTRA_QUERY: &str = r##"
-                (primitive_type) @type.builtin
-                (sized_type_specifier) @type.builtin
-                (type_identifier) @type
-                (system_lib_string) @string
-                (char_literal) @string
-                (number_literal) @number
-                (true) @constant.builtin
-                (false) @constant.builtin
-                (null) @constant.builtin
-                (call_expression function: (identifier) @function)
-                (call_expression function: (field_expression field: (field_identifier) @function.method))
-                ["#include" "#define" "#ifdef" "#ifndef" "#endif" "#if" "#else" "#elif"] @keyword
-                ["(" ")" "[" "]" "{" "}"] @punctuation.bracket
-                ["," ";" "." "->"] @punctuation.delimiter
-                ["+" "-" "*" "/" "%" "=" "+=" "-=" "*=" "/=" "|=" "&=" "^=" "==" "!=" "<" ">" "<=" ">=" "&&" "||" "!" "&" "|" "^" "~" "<<" ">>" "++" "--" "?" ":"] @operator
-            "##;
-            let query = format!("{}\n{}", tree_sitter_c::HIGHLIGHT_QUERY, C_EXTRA_QUERY);
-            HighlightConfiguration::new(tree_sitter_c::LANGUAGE.into(), "c", &query, "", "").ok()
-        }
-        LanguageId::Cpp => {
-            // tree-sitter-cpp's HIGHLIGHT_QUERY is a delta on top of tree-sitter-c;
-            // add extra captures for brackets, operators, namespaces, and directives to match VS Code / Zed.
-            const CPP_EXTRA_QUERY: &str = r##"
-                (primitive_type) @type.builtin
-                (sized_type_specifier) @type.builtin
-                (type_identifier) @type
-                (namespace_identifier) @type
-                (system_lib_string) @string
-                (char_literal) @string
-                (number_literal) @number
-                (true) @constant.builtin
-                (false) @constant.builtin
-                (null) @constant.builtin
-                (call_expression function: (identifier) @function)
-                (call_expression function: (field_expression field: (field_identifier) @function.method))
-                (call_expression function: (qualified_identifier name: (identifier) @function))
-                ["#include" "#define" "#ifdef" "#ifndef" "#endif" "#if" "#else" "#elif"] @keyword
-                ["(" ")" "[" "]" "{" "}"] @punctuation.bracket
-                ["," ";" "::" "." "->"] @punctuation.delimiter
-                ["+" "-" "*" "/" "%" "=" "+=" "-=" "*=" "/=" "|=" "&=" "^=" "==" "!=" "<" ">" "<=" ">=" "&&" "||" "!" "&" "|" "^" "~" "<<" ">>" "++" "--" "?" ":"] @operator
-            "##;
-            let query = format!(
-                "{}\n{}\n{}",
+        LanguageId::C => try_config(
+            tree_sitter_c::LANGUAGE.into(),
+            "c",
+            include_str!("queries/c.scm"),
+            tree_sitter_c::HIGHLIGHT_QUERY,
+        ),
+        LanguageId::Cpp => try_config(
+            tree_sitter_cpp::LANGUAGE.into(),
+            "cpp",
+            include_str!("queries/cpp.scm"),
+            &format!(
+                "{}\n{}",
                 tree_sitter_c::HIGHLIGHT_QUERY,
-                tree_sitter_cpp::HIGHLIGHT_QUERY,
-                CPP_EXTRA_QUERY
-            );
-            HighlightConfiguration::new(tree_sitter_cpp::LANGUAGE.into(), "cpp", &query, "", "")
-                .ok()
-        }
-        LanguageId::Python => HighlightConfiguration::new(
+                tree_sitter_cpp::HIGHLIGHT_QUERY
+            ),
+        ),
+        LanguageId::Python => try_config(
             tree_sitter_python::LANGUAGE.into(),
             "python",
+            include_str!("queries/python.scm"),
             tree_sitter_python::HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok(),
-        LanguageId::JavaScript => {
-            let query = format!(
-                "{}\n{}",
-                tree_sitter_javascript::HIGHLIGHT_QUERY,
-                tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
-            );
-            HighlightConfiguration::new(
-                tree_sitter_javascript::LANGUAGE.into(),
-                "javascript",
-                &query,
-                tree_sitter_javascript::INJECTIONS_QUERY,
-                tree_sitter_javascript::LOCALS_QUERY,
-            )
-            .ok()
-        }
-        LanguageId::TypeScript => {
-            // tree-sitter-typescript's HIGHLIGHTS_QUERY is a delta on top of tree-sitter-javascript
-            let query = format!(
-                "{}\n{}",
-                tree_sitter_javascript::HIGHLIGHT_QUERY,
-                tree_sitter_typescript::HIGHLIGHTS_QUERY
-            );
-            HighlightConfiguration::new(
-                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-                "typescript",
-                &query,
-                "",
-                tree_sitter_typescript::LOCALS_QUERY,
-            )
-            .ok()
-        }
-        LanguageId::Tsx => {
-            let query = format!(
-                "{}\n{}\n{}",
-                tree_sitter_javascript::HIGHLIGHT_QUERY,
-                tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
-                tree_sitter_typescript::HIGHLIGHTS_QUERY
-            );
-            HighlightConfiguration::new(
-                tree_sitter_typescript::LANGUAGE_TSX.into(),
-                "tsx",
-                &query,
-                "",
-                tree_sitter_typescript::LOCALS_QUERY,
-            )
-            .ok()
-        }
-        LanguageId::Json => HighlightConfiguration::new(
+        ),
+        LanguageId::JavaScript => try_config(
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+            "javascript",
+            include_str!("queries/javascript.scm"),
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+        ),
+        LanguageId::TypeScript => try_config(
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            "typescript",
+            include_str!("queries/typescript.scm"),
+            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        ),
+        LanguageId::Tsx => try_config(
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+            "tsx",
+            include_str!("queries/tsx.scm"),
+            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        ),
+        LanguageId::Json => try_config(
             tree_sitter_json::LANGUAGE.into(),
             "json",
+            include_str!("queries/json.scm"),
             tree_sitter_json::HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok(),
-        LanguageId::Html => HighlightConfiguration::new(
+        ),
+        LanguageId::Html => try_config(
             tree_sitter_html::LANGUAGE.into(),
             "html",
+            include_str!("queries/html.scm"),
             tree_sitter_html::HIGHLIGHTS_QUERY,
-            tree_sitter_html::INJECTIONS_QUERY,
-            "",
-        )
-        .ok(),
-        LanguageId::Css => HighlightConfiguration::new(
+        ),
+        LanguageId::Css => try_config(
             tree_sitter_css::LANGUAGE.into(),
             "css",
+            include_str!("queries/css.scm"),
             tree_sitter_css::HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok(),
+        ),
     }
 }
 

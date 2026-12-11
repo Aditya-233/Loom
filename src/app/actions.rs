@@ -90,11 +90,7 @@ impl App {
 
     pub fn close_buffer(&mut self, bid: usize) {
         if self.buffers.len() <= 1 {
-            self.buffers[0] = TextBuffer::empty(self.alloc_buffer_id());
-            let new_id = self.buffers[0].id;
-            if let Some(p) = self.splits.find_pane_mut(self.active_pane) {
-                p.buffer_id = new_id;
-            }
+            self.should_quit = true;
             return;
         }
         self.buffers.retain(|b| b.id != bid);

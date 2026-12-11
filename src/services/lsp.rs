@@ -1,6 +1,6 @@
 use crate::config::LspServerConfig;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -135,6 +135,7 @@ pub enum LspEvent {
         path: PathBuf,
         edits: Vec<TextEdit>,
     },
+    ServerInstalled { group: String },
     Status(String),
 }
 
@@ -156,11 +157,12 @@ struct LspServer {
 
 impl LspServer {
     fn spawn(
+        bin_path: &Path,
         cfg: &LspServerConfig,
         root: &Path,
         event_tx: Sender<LspEvent>,
     ) -> Result<Self, String> {
-        let mut child = Command::new(&cfg.command)
+        let mut child = Command::new(bin_path)
             .args(&cfg.args)
             .current_dir(root)
             .stdin(Stdio::piped())
@@ -278,6 +280,7 @@ pub struct LspManager {
     root: PathBuf,
     servers: HashMap<String, LspServer>,
     failed_langs: HashMap<String, String>,
+    installing_groups: HashSet<String>,
     event_tx: Sender<LspEvent>,
     pub event_rx: Receiver<LspEvent>,
 }
@@ -290,8 +293,16 @@ impl LspManager {
             root,
             servers: HashMap::new(),
             failed_langs: HashMap::new(),
+            installing_groups: HashSet::new(),
             event_tx,
             event_rx,
+        }
+    }
+
+    pub fn mark_installed(&mut self, group: &str) {
+        self.installing_groups.remove(group);
+        for lang in langs_for_group(group) {
+            self.failed_langs.remove(*lang);
         }
     }
 
@@ -300,11 +311,28 @@ impl LspManager {
             return None;
         }
         if !self.servers.contains_key(lang) {
-            let cfg = self.configs.get(lang)?;
+            let cfg = self.configs.get(lang)?.clone();
             if !cfg.enabled {
                 return None;
             }
-            match LspServer::spawn(cfg, &self.root, self.event_tx.clone()) {
+            let Some(bin_path) = resolve_lsp_binary(lang, &cfg) else {
+                // Zed-style on-demand auto-install into ~/.local/share/loom/lsp/
+                if let Some(group) = lsp_group_for_lang(lang) {
+                    if self.installing_groups.insert(group.to_string()) {
+                        let tx = self.event_tx.clone();
+                        let group_owned = group.to_string();
+                        let cache_dir = loom_lsp_cache_dir();
+                        thread::spawn(move || {
+                            auto_install_lsp_group(&group_owned, &cache_dir, &tx);
+                        });
+                    }
+                } else {
+                    self.failed_langs
+                        .insert(lang.to_string(), format!("{} not found", cfg.command));
+                }
+                return None;
+            };
+            match LspServer::spawn(&bin_path, &cfg, &self.root, self.event_tx.clone()) {
                 Ok(srv) => {
                     let _ = self
                         .event_tx
@@ -729,6 +757,224 @@ pub fn path_to_uri(path: &Path) -> String {
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let stripped = uri.strip_prefix("file://")?;
     Some(PathBuf::from(stripped.replace("%20", " ")))
+}
+
+
+pub fn lsp_group_for_lang(lang: &str) -> Option<&'static str> {
+    match lang {
+        "c" | "cpp" => Some("clangd"),
+        "python" => Some("pyright"),
+        "javascript" | "typescript" | "tsx" => Some("ts"),
+        "json" | "html" | "css" => Some("vscode-langservers"),
+        _ => None,
+    }
+}
+
+pub fn langs_for_group(group: &str) -> &'static [&'static str] {
+    match group {
+        "clangd" => &["c", "cpp"],
+        "pyright" => &["python"],
+        "ts" => &["javascript", "typescript", "tsx"],
+        "vscode-langservers" => &["json", "html", "css"],
+        _ => &[],
+    }
+}
+
+pub fn loom_lsp_cache_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("loom").join("lsp");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("loom")
+        .join("lsp")
+}
+
+fn which_in_path(cmd: &str) -> Option<PathBuf> {
+    let p = Path::new(cmd);
+    if p.is_absolute() && p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(cmd);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_cached_clangd(cache_dir: &Path) -> Option<PathBuf> {
+    let base = cache_dir.join("clangd");
+    let direct = base.join("bin").join("clangd");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(&base).ok()?;
+    for entry in entries.flatten() {
+        let cand = entry.path().join("bin").join("clangd");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn resolve_lsp_binary(lang: &str, cfg: &LspServerConfig) -> Option<PathBuf> {
+    // 1. User-installed binary on $PATH (same precedence as Zed's check_if_user_installed)
+    if let Some(found) = which_in_path(&cfg.command) {
+        return Some(found);
+    }
+    // 2. Loom-managed local cache (~/.local/share/loom/lsp/...)
+    let cache = loom_lsp_cache_dir();
+    match lang {
+        "c" | "cpp" => find_cached_clangd(&cache),
+        "python" => {
+            let p = cache.join("pyright/node_modules/.bin/pyright-langserver");
+            p.is_file().then_some(p)
+        }
+        "javascript" | "typescript" | "tsx" => {
+            let p = cache.join("ts/node_modules/.bin/typescript-language-server");
+            p.is_file().then_some(p)
+        }
+        "json" => {
+            let p = cache.join("vscode-langservers/node_modules/.bin/vscode-json-language-server");
+            p.is_file().then_some(p)
+        }
+        "html" => {
+            let p = cache.join("vscode-langservers/node_modules/.bin/vscode-html-language-server");
+            p.is_file().then_some(p)
+        }
+        "css" => {
+            let p = cache.join("vscode-langservers/node_modules/.bin/vscode-css-language-server");
+            p.is_file().then_some(p)
+        }
+        _ => None,
+    }
+}
+
+fn auto_install_lsp_group(group: &str, cache_dir: &Path, tx: &Sender<LspEvent>) {
+    let _ = tx.send(LspEvent::Status(format!(
+        "LSP: downloading {} (one-time)...",
+        group
+    )));
+    let res = match group {
+        "clangd" => install_clangd_from_github(cache_dir),
+        "pyright" => install_npm_lsp(&cache_dir.join("pyright"), &["pyright"]),
+        "ts" => install_npm_lsp(
+            &cache_dir.join("ts"),
+            &["typescript-language-server", "typescript"],
+        ),
+        "vscode-langservers" => install_npm_lsp(
+            &cache_dir.join("vscode-langservers"),
+            &["vscode-langservers-extracted"],
+        ),
+        _ => Err("unsupported LSP group".into()),
+    };
+    match res {
+        Ok(()) => {
+            let _ = tx.send(LspEvent::ServerInstalled {
+                group: group.to_string(),
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(LspEvent::Status(format!(
+                "LSP auto-install ({}) failed: {}",
+                group, err
+            )));
+        }
+    }
+}
+
+/// Mirrors Zed's `crates/languages/src/c.rs`: fetch latest `clangd/clangd` GitHub release
+/// for Linux/macOS and extract `clangd-{linux|mac}-{tag}.zip` into `~/.local/share/loom/lsp/clangd/`.
+fn install_clangd_from_github(cache_dir: &Path) -> Result<(), String> {
+    let os_suffix = match std::env::consts::OS {
+        "macos" => "mac",
+        "linux" => "linux",
+        other => return Err(format!("unsupported OS: {}", other)),
+    };
+    let meta_out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: loom-editor",
+            "https://api.github.com/repos/clangd/clangd/releases/latest",
+        ])
+        .output()
+        .map_err(|e| format!("curl required for clangd download: {}", e))?;
+    if !meta_out.status.success() {
+        return Err("failed to query clangd GitHub release".into());
+    }
+    let release: Value =
+        serde_json::from_slice(&meta_out.stdout).map_err(|e| format!("bad JSON: {}", e))?;
+    let tag = release["tag_name"]
+        .as_str()
+        .ok_or("missing tag_name in clangd release")?;
+    let want_name = format!("clangd-{}-{}.zip", os_suffix, tag);
+    let url = release["assets"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| a["name"].as_str() == Some(want_name.as_str()))
+                .and_then(|a| a["browser_download_url"].as_str())
+        })
+        .ok_or_else(|| format!("release asset {} not found", want_name))?;
+
+    let target_dir = cache_dir.join("clangd");
+    std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+    let zip_path = target_dir.join(&want_name);
+
+    let dl = Command::new("curl")
+        .args(["-fsSL", "-o"])
+        .arg(&zip_path)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("curl download failed: {}", e))?;
+    if !dl.success() {
+        return Err("failed downloading clangd archive".into());
+    }
+
+    let unzip = Command::new("unzip")
+        .args(["-qo"])
+        .arg(&zip_path)
+        .arg("-d")
+        .arg(&target_dir)
+        .status()
+        .map_err(|e| format!("unzip required to extract clangd: {}", e))?;
+    let _ = std::fs::remove_file(&zip_path);
+    if !unzip.success() {
+        return Err("failed extracting clangd archive".into());
+    }
+    if find_cached_clangd(cache_dir).is_none() {
+        return Err("clangd binary missing after extraction".into());
+    }
+    Ok(())
+}
+
+fn install_npm_lsp(prefix_dir: &Path, packages: &[&str]) -> Result<(), String> {
+    std::fs::create_dir_all(prefix_dir).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new("npm");
+    cmd.args(["install", "--no-audit", "--no-fund", "--silent", "--prefix"])
+        .arg(prefix_dir)
+        .args(packages)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let out = cmd
+        .output()
+        .map_err(|e| format!("npm required for JS/Python/Web LSP auto-install: {}", e))?;
+    if !out.status.success() {
+        return Err("npm install exited with error".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

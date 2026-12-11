@@ -56,6 +56,7 @@ impl App {
         if self.hover_text.is_some() {
             self.hover_text = None;
             self.hover_anchor_screen = None;
+            self.hover_scroll = 0;
             if key.code == KeyCode::Esc {
                 return;
             }
@@ -413,33 +414,53 @@ impl App {
 
         match mouse.kind {
             MouseEventKind::Moved => {
-                // Auto-close hover popup if mouse moves away from its anchor
+                let over_hover_popup = self.hover_text.is_some()
+                    && layout
+                        .hover_area
+                        .map_or(false, |r| rect_contains(r, mx, my));
+                // Keep hover open when pointer is inside the hover popup (so user can scroll it)
+                // or right on/adjacent to its anchor symbol; otherwise auto-close.
                 if let Some((hx, hy)) = self.hover_anchor_screen {
                     if self.hover_text.is_some()
+                        && !over_hover_popup
                         && (mx.abs_diff(hx) > 2 || my.abs_diff(hy) > 1)
                     {
                         self.hover_text = None;
                         self.hover_anchor_screen = None;
+                        self.hover_scroll = 0;
                     }
                 }
-                // Track dwell over editor text for mouse-triggered LSP hover
-                let over_editor = layout
-                    .panes
-                    .iter()
-                    .any(|p| rect_contains(p.text_area, mx, my));
-                if over_editor {
-                    if self.hover_mouse_pos != Some((mx, my)) {
-                        self.hover_mouse_pos = Some((mx, my));
-                        self.hover_mouse_since = Some(Instant::now());
-                    }
-                } else {
+                // Don't start a new hover dwell while pointer is reading/scrolling inside current popup
+                if over_hover_popup {
                     self.hover_mouse_pos = None;
                     self.hover_mouse_since = None;
+                } else {
+                    let over_editor = layout
+                        .panes
+                        .iter()
+                        .any(|p| rect_contains(p.text_area, mx, my));
+                    if over_editor {
+                        if self.hover_mouse_pos != Some((mx, my)) {
+                            self.hover_mouse_pos = Some((mx, my));
+                            self.hover_mouse_since = Some(Instant::now());
+                        }
+                    } else {
+                        self.hover_mouse_pos = None;
+                        self.hover_mouse_since = None;
+                    }
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.hover_text.is_some()
+                    && layout
+                        .hover_area
+                        .map_or(false, |r| rect_contains(r, mx, my))
+                {
+                    return;
+                }
                 self.hover_text = None;
                 self.hover_anchor_screen = None;
+                self.hover_scroll = 0;
                 self.completion_popup = None;
 
                 if let Some(sa) = layout.sidebar_area {
@@ -499,15 +520,34 @@ impl App {
                 self.dragging_selection = false;
             }
             MouseEventKind::ScrollUp => {
+                if self.hover_text.is_some()
+                    && layout
+                        .hover_area
+                        .map_or(false, |r| rect_contains(r, mx, my))
+                {
+                    self.hover_scroll = self.hover_scroll.saturating_sub(3);
+                    return;
+                }
                 self.hover_text = None;
                 self.hover_anchor_screen = None;
+                self.hover_scroll = 0;
                 if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
                     pane.scroll_line = pane.scroll_line.saturating_sub(3);
                 }
             }
             MouseEventKind::ScrollDown => {
+                if self.hover_text.is_some()
+                    && layout
+                        .hover_area
+                        .map_or(false, |r| rect_contains(r, mx, my))
+                {
+                    self.hover_scroll =
+                        (self.hover_scroll + 3).min(layout.hover_max_scroll);
+                    return;
+                }
                 self.hover_text = None;
                 self.hover_anchor_screen = None;
+                self.hover_scroll = 0;
                 let max_line = self.active_buffer_mut().line_count().saturating_sub(1);
                 if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
                     pane.scroll_line = (pane.scroll_line + 3).min(max_line);

@@ -55,6 +55,7 @@ pub struct App {
     pub pending_completion_at: Option<Instant>,
     pub hover_text: Option<String>,
     pub hover_anchor_screen: Option<(u16, u16)>,
+    pub hover_scroll: usize,
     pub hover_mouse_pos: Option<(u16, u16)>,
     pub hover_mouse_since: Option<Instant>,
     pub syntax: SyntaxEngine,
@@ -117,6 +118,7 @@ impl App {
             pending_completion_at: None,
             hover_text: None,
             hover_anchor_screen: None,
+            hover_scroll: 0,
             hover_mouse_pos: None,
             hover_mouse_since: None,
             syntax: SyntaxEngine::new(),
@@ -293,6 +295,7 @@ impl App {
                 }
                 LspEvent::Hover { text } => {
                     self.hover_text = Some(text);
+                    self.hover_scroll = 0;
                 }
                 LspEvent::Definition { path, line, col } => {
                     if let Ok(bid) = self.open_file_path(path) {
@@ -323,6 +326,30 @@ impl App {
                         b.apply_edits(byte_edits);
                         self.status_message = Some("Formatted via LSP".into());
                         self.notify_active_buffer_changed();
+                    }
+                }
+                LspEvent::ServerInstalled { group } => {
+                    self.lsp.mark_installed(&group);
+                    let to_open: Vec<(String, PathBuf, String)> = self
+                        .buffers
+                        .iter_mut()
+                        .filter_map(|b| {
+                            if b.is_large_file {
+                                return None;
+                            }
+                            let path = b.path.clone()?;
+                            let lang = LanguageId::from_path(&path)?;
+                            if crate::services::lsp::lsp_group_for_lang(lang.lsp_id())
+                                == Some(group.as_str())
+                            {
+                                Some((lang.lsp_id().to_string(), path, b.full_text()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    for (lang_id, path, text) in to_open {
+                        self.lsp.did_open(&lang_id, &path, &text);
                     }
                 }
                 LspEvent::Status(msg) => {

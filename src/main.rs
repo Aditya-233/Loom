@@ -185,6 +185,15 @@ mod integration_tests {
     }
 
     #[test]
+    fn closing_last_tab_quits_app() {
+        let mut app = App::new(Vec::new());
+        assert!(!app.should_quit);
+        let bid = app.active_buffer_id();
+        app.close_buffer(bid);
+        assert!(app.should_quit, "closing the last buffer should quit the TUI");
+    }
+
+    #[test]
     fn dir_arg_and_inline_diagnostics_render() {
         let dir = std::env::temp_dir().join("loom_test_dir_cli");
         let _ = std::fs::create_dir_all(&dir);
