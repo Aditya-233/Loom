@@ -113,28 +113,262 @@ impl CompletionPopup {
     }
 }
 
-fn wrap_hover_lines(text: &str, max_width: usize) -> Vec<String> {
+struct StyledHoverLine {
+    spans: Vec<(String, Style)>,
+}
+
+fn push_wrapped_spans(
+    spans: Vec<(String, Style)>,
+    max_width: usize,
+    out: &mut Vec<StyledHoverLine>,
+) {
     let width = max_width.max(12);
-    let mut out = Vec::new();
-    for raw in text.lines() {
-        if raw.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let mut cur = String::new();
-        let mut cur_len = 0usize;
-        for ch in raw.chars() {
+    if spans.is_empty() {
+        out.push(StyledHoverLine { spans: Vec::new() });
+        return;
+    }
+    let mut cur_spans: Vec<(String, Style)> = Vec::new();
+    let mut cur_len = 0usize;
+    for (seg, style) in spans {
+        let mut piece = String::new();
+        for ch in seg.chars() {
             if cur_len >= width {
-                out.push(cur);
-                cur = String::new();
+                if !piece.is_empty() {
+                    cur_spans.push((std::mem::take(&mut piece), style));
+                }
+                out.push(StyledHoverLine {
+                    spans: std::mem::take(&mut cur_spans),
+                });
                 cur_len = 0;
             }
-            cur.push(ch);
+            piece.push(ch);
             cur_len += 1;
         }
-        if !cur.is_empty() {
-            out.push(cur);
+        if !piece.is_empty() {
+            cur_spans.push((piece, style));
         }
+    }
+    if !cur_spans.is_empty() || out.is_empty() {
+        out.push(StyledHoverLine { spans: cur_spans });
+    }
+}
+
+fn style_code_line(line: &str, base: Style, theme: &Theme) -> Vec<(String, Style)> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with('#') && !trimmed.starts_with("#include") {
+        return vec![(line.to_string(), base.fg(theme.syn_comment))];
+    }
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            out.push((line[i..].to_string(), base.fg(theme.syn_comment)));
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push((line[start..i].to_string(), base.fg(theme.syn_string)));
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            let next_non_ws = line[i..].bytes().find(|c| !c.is_ascii_whitespace());
+            let color = match word {
+                "template" | "typename" | "class" | "struct" | "enum" | "namespace"
+                | "inline" | "constexpr" | "const" | "static" | "virtual" | "override"
+                | "public" | "private" | "protected" | "return" | "auto" | "fn" | "def"
+                | "function" | "export" | "import" | "async" | "await" | "let" | "var"
+                | "using" | "noexcept" | "explicit" | "extern" => theme.syn_keyword,
+                "void" | "bool" | "int" | "long" | "short" | "char" | "float" | "double"
+                | "unsigned" | "signed" | "size_t" | "string" | "number" | "boolean"
+                | "any" | "unknown" | "never" | "str" | "None" => theme.syn_type_builtin,
+                "true" | "false" | "nullptr" | "NULL" | "null" | "undefined" => theme.syn_constant,
+                _ if next_non_ws == Some(b'(') => theme.syn_function,
+                _ if next_non_ws == Some(b'<')
+                    || word.chars().next().map_or(false, |c| c.is_ascii_uppercase()) =>
+                {
+                    theme.syn_type
+                }
+                _ => theme.fg,
+            };
+            out.push((word.to_string(), base.fg(color)));
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            out.push((line[start..i].to_string(), base.fg(theme.syn_number)));
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        let color = if matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';') {
+            theme.syn_punctuation
+        } else if matches!(ch, '<' | '>' | ':' | '=' | '*' | '&' | '+' | '-' | '/' | '!' | '?') {
+            theme.syn_operator
+        } else {
+            theme.fg
+        };
+        out.push((ch.to_string(), base.fg(color)));
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn style_inline_markdown(text: &str, base: Style, theme: &Theme) -> Vec<(String, Style)> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    let mut buf = String::new();
+    for ch in text.chars() {
+        if ch == '`' {
+            if !buf.is_empty() {
+                let st = if in_code {
+                    base.fg(theme.syn_type)
+                } else {
+                    base.fg(theme.fg)
+                };
+                out.push((std::mem::take(&mut buf), st));
+            }
+            in_code = !in_code;
+        } else {
+            buf.push(ch);
+        }
+    }
+    if !buf.is_empty() {
+        let st = if in_code {
+            base.fg(theme.syn_type)
+        } else {
+            base.fg(theme.fg)
+        };
+        out.push((buf, st));
+    }
+    out
+}
+
+fn build_styled_hover_lines(text: &str, max_width: usize, theme: &Theme) -> Vec<StyledHoverLine> {
+    let base = Style::default().bg(theme.popup_bg).fg(theme.fg);
+    let mut out = Vec::new();
+    let mut in_fence = false;
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if trimmed.is_empty() {
+            out.push(StyledHoverLine { spans: Vec::new() });
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            let rule = "─".repeat(max_width.min(60));
+            out.push(StyledHoverLine {
+                spans: vec![(rule, base.fg(theme.border))],
+            });
+            continue;
+        }
+        if in_fence {
+            let spans = style_code_line(raw, base, theme);
+            push_wrapped_spans(spans, max_width, &mut out);
+            continue;
+        }
+        // Markdown headings (`### function ...`)
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let title = rest.trim_start_matches('#').trim();
+            let spans = vec![(
+                title.to_string(),
+                base.fg(theme.syn_function).add_modifier(Modifier::BOLD),
+            )];
+            push_wrapped_spans(spans, max_width, &mut out);
+            continue;
+        }
+        // Doxygen tags (`@brief`, `@param`, `@tparam`, `@return`, `@ingroup`, `@headerfile`, `@since`)
+        if trimmed.starts_with('@') {
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let tag = parts.next().unwrap_or("");
+            let rest = parts.next().unwrap_or("").trim();
+            let mut spans = vec![(
+                tag.to_string(),
+                base.fg(theme.syn_keyword).add_modifier(Modifier::BOLD),
+            )];
+            if !rest.is_empty() {
+                spans.push((" ".to_string(), base));
+                if matches!(tag, "@param" | "@tparam" | "@headerfile") {
+                    let mut rparts = rest.splitn(2, char::is_whitespace);
+                    let pname = rparts.next().unwrap_or("");
+                    let pdesc = rparts.next().unwrap_or("").trim();
+                    let name_color = if tag == "@headerfile" {
+                        theme.syn_string
+                    } else {
+                        theme.syn_parameter
+                    };
+                    spans.push((pname.to_string(), base.fg(name_color)));
+                    if !pdesc.is_empty() {
+                        spans.push((" ".to_string(), base));
+                        spans.extend(style_inline_markdown(pdesc, base, theme));
+                    }
+                } else {
+                    spans.extend(style_inline_markdown(rest, base, theme));
+                }
+            }
+            push_wrapped_spans(spans, max_width, &mut out);
+            continue;
+        }
+        // `provided by <header>`
+        if let Some(hdr) = trimmed.strip_prefix("provided by ") {
+            let spans = vec![
+                ("provided by ".to_string(), base.fg(theme.syn_comment)),
+                (hdr.to_string(), base.fg(theme.syn_string)),
+            ];
+            push_wrapped_spans(spans, max_width, &mut out);
+            continue;
+        }
+        // C++/code signature lines outside fences (plain-text clangd hover)
+        if trimmed.starts_with("//")
+            || trimmed.starts_with("template ")
+            || trimmed.starts_with("template<")
+            || trimmed.starts_with("inline ")
+            || trimmed.starts_with("constexpr ")
+            || trimmed.starts_with("class ")
+            || trimmed.starts_with("struct ")
+            || trimmed.starts_with("namespace ")
+            || trimmed.starts_with("void ")
+        {
+            let spans = style_code_line(raw, base, theme);
+            push_wrapped_spans(spans, max_width, &mut out);
+            continue;
+        }
+        // Bullet list items (e.g. `- std::vector<int> a`)
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            let mut spans = vec![("• ".to_string(), base.fg(theme.syn_operator))];
+            spans.extend(style_code_line(rest, base, theme));
+            push_wrapped_spans(spans, max_width, &mut out);
+            continue;
+        }
+        let spans = style_inline_markdown(raw, base, theme);
+        push_wrapped_spans(spans, max_width, &mut out);
     }
     out
 }
@@ -154,12 +388,12 @@ pub fn render_hover_popup(
         .max()
         .unwrap_or(20);
     let inner_w = raw_max
-        .clamp(28, 72)
+        .clamp(32, 74)
         .min(screen.width.saturating_sub(4)) as usize;
     if inner_w < 8 {
         return None;
     }
-    let wrapped = wrap_hover_lines(text, inner_w);
+    let wrapped = build_styled_hover_lines(text, inner_w, theme);
     if wrapped.is_empty() {
         return None;
     }
@@ -198,14 +432,22 @@ pub fn render_hover_popup(
     let inner = block.inner(area);
     block.render(area, buf);
 
-    for (i, line) in wrapped.iter().skip(eff_scroll).take(inner.height as usize).enumerate() {
-        buf.set_stringn(
-            inner.x,
-            inner.y + i as u16,
-            line,
-            inner.width as usize,
-            Style::default().bg(theme.popup_bg).fg(theme.fg),
-        );
+    for (i, line) in wrapped
+        .iter()
+        .skip(eff_scroll)
+        .take(inner.height as usize)
+        .enumerate()
+    {
+        let mut cx = inner.x;
+        let max_x = inner.x + inner.width;
+        for (seg, style) in &line.spans {
+            if cx >= max_x {
+                break;
+            }
+            let avail = (max_x - cx) as usize;
+            let (end_x, _) = buf.set_stringn(cx, inner.y + i as u16, seg, avail, *style);
+            cx = end_x;
+        }
     }
     Some((area, max_scroll))
 }
@@ -222,9 +464,9 @@ pub fn render_terminal_pane(
     }
     let block = Block::default()
         .title(if focused {
-            " Terminal (focused — Ctrl+` to hide / Esc to unfocus) "
+            " Terminal (drag top border or Alt+↑/↓ to resize · Ctrl+` to hide) "
         } else {
-            " Terminal (click or Ctrl+` to focus) "
+            " Terminal (drag top border or Alt+↑/↓ to resize · click to focus) "
         })
         .borders(Borders::TOP)
         .border_style(Style::default().fg(if focused {

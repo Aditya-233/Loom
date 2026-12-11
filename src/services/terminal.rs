@@ -2,6 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -11,6 +12,7 @@ pub struct EmbeddedTerminal {
     writer: Box<dyn Write + Send>,
     pub rows: u16,
     pub cols: u16,
+    dirty: Arc<AtomicBool>,
 }
 
 impl EmbeddedTerminal {
@@ -48,6 +50,8 @@ impl EmbeddedTerminal {
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 2000)));
         let parser_clone = Arc::clone(&parser);
+        let dirty = Arc::new(AtomicBool::new(true));
+        let dirty_clone = Arc::clone(&dirty);
 
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -58,6 +62,7 @@ impl EmbeddedTerminal {
                         if let Ok(mut p) = parser_clone.lock() {
                             p.process(&buf[..n]);
                         }
+                        dirty_clone.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -69,6 +74,7 @@ impl EmbeddedTerminal {
             writer,
             rows,
             cols,
+            dirty,
         })
     }
 
@@ -89,6 +95,18 @@ impl EmbeddedTerminal {
         if let Ok(mut p) = self.parser.lock() {
             p.screen_mut().set_size(rows, cols);
         }
+    }
+
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn send_line(&mut self, line: &str) {
+        let _ = self.writer.write_all(line.as_bytes());
+        let _ = self.writer.write_all(b"
+");
+        let _ = self.writer.flush();
     }
 
     pub fn send_key(&mut self, key: KeyEvent) {

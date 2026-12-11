@@ -284,7 +284,7 @@ impl LspServer {
                                 "insertReplaceSupport": false
                             }
                         },
-                        "hover": { "contentFormat": ["plaintext", "markdown"] },
+                        "hover": { "contentFormat": ["markdown", "plaintext"] },
                         "definition": {},
                         "formatting": {},
                         "publishDiagnostics": {

@@ -141,6 +141,18 @@ impl App {
                 self.focus = Focus::Editor;
                 return;
             }
+            if alt && key.code == KeyCode::Up {
+                self.adjust_terminal_height(5);
+                return;
+            }
+            if alt && key.code == KeyCode::Down {
+                self.adjust_terminal_height(-5);
+                return;
+            }
+            if (ctrl && shift && key.code == KeyCode::F(12)) || key.code == KeyCode::F(5) {
+                self.run_task(0);
+                return;
+            }
             if let Some(ref mut term) = self.terminal {
                 term.send_key(key);
             }
@@ -231,7 +243,11 @@ impl App {
                 self.trigger_lsp_hover();
             }
             KeyCode::Char(' ') if ctrl => self.trigger_lsp_completion(),
+            KeyCode::F(12) if ctrl && shift => self.run_task(0),
+            KeyCode::F(5) => self.run_task(0),
             KeyCode::F(12) => self.trigger_lsp_definition(),
+            KeyCode::Up if alt && self.terminal_open => self.adjust_terminal_height(5),
+            KeyCode::Down if alt && self.terminal_open => self.adjust_terminal_height(-5),
             // Format Document: Alt+Shift+F (including 'F'+alt) or Ctrl+Shift+I
             KeyCode::Char('F') if alt => self.trigger_lsp_format(),
             KeyCode::Char('f') if alt && shift => self.trigger_lsp_format(),
@@ -483,6 +499,10 @@ impl App {
                     }
                 }
                 if let Some(ta) = layout.terminal_area {
+                    if my == ta.y && mx >= ta.x && mx < ta.x + ta.width {
+                        self.resizing_terminal = true;
+                        return;
+                    }
                     if rect_contains(ta, mx, my) {
                         self.focus = Focus::Terminal;
                         return;
@@ -515,6 +535,15 @@ impl App {
                     }
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) if self.resizing_terminal => {
+                let main = layout.main_area;
+                if main.height > 8 {
+                    let bottom = main.y + main.height;
+                    let new_h = bottom.saturating_sub(my);
+                    let pct = ((new_h as u32 * 100) / main.height as u32).clamp(15, 85) as u16;
+                    self.config.terminal_height_pct = pct;
+                }
+            }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging_selection => {
                 if let Some(pinfo) = layout.panes.iter().find(|p| p.pane_id == self.active_pane) {
                     if rect_contains(pinfo.text_area, mx, my) {
@@ -524,6 +553,7 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.dragging_selection = false;
+                self.resizing_terminal = false;
             }
             MouseEventKind::ScrollUp => {
                 if self.hover_text.is_some()

@@ -16,6 +16,7 @@ use ratatui::Frame;
 #[derive(Debug, Default, Clone)]
 pub struct LayoutMetrics {
     pub sidebar_area: Option<Rect>,
+    pub main_area: Rect,
     pub terminal_area: Option<Rect>,
     pub panes: Vec<PaneRenderInfo>,
     pub hover_area: Option<Rect>,
@@ -33,6 +34,7 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
 
     // Reserve bottom row for status bar
     let main_area = Rect::new(screen.x, screen.y, screen.width, screen.height - 1);
+    metrics.main_area = main_area;
     let status_area = Rect::new(screen.x, screen.y + screen.height - 1, screen.width, 1);
 
     // Optional left file explorer sidebar

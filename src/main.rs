@@ -85,12 +85,16 @@ fn run_loop(
     app: &mut App,
 ) -> io::Result<()> {
     let mut last_frame = Instant::now() - FRAME_DURATION;
+    let mut needs_redraw = true;
 
     while !app.should_quit {
-        app.tick();
+        if app.tick() {
+            needs_redraw = true;
+        }
 
-        if last_frame.elapsed() >= FRAME_DURATION {
+        if needs_redraw && last_frame.elapsed() >= FRAME_DURATION {
             last_frame = Instant::now();
+            needs_redraw = false;
             let _ = execute!(io::stdout(), BeginSynchronizedUpdate);
             let mut metrics = ui::LayoutMetrics::default();
             terminal.draw(|frame| {
@@ -103,6 +107,7 @@ fn run_loop(
         if event::poll(Duration::from_millis(16))? {
             let ev = event::read()?;
             app.handle_event(ev);
+            needs_redraw = true;
             // Coalesce any immediately queued input events before next draw
             while event::poll(Duration::ZERO)? {
                 let ev = event::read()?;

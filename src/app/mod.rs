@@ -74,6 +74,7 @@ pub struct App {
     pub status_message: Option<String>,
     pub last_layout: LayoutMetrics,
     pub dragging_selection: bool,
+    pub resizing_terminal: bool,
     pub last_recovery: Instant,
     pub file_launch: bool,
     pub should_quit: bool,
@@ -140,6 +141,7 @@ impl App {
             status_message: None,
             last_layout: LayoutMetrics::default(),
             dragging_selection: false,
+            resizing_terminal: false,
             last_recovery: Instant::now(),
             file_launch,
             should_quit: false,
@@ -288,11 +290,15 @@ impl App {
     }
 
     /// Periodic non-blocking housekeeping: drain LSP events & write crash recovery snapshots.
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
         // 1. Drain LSP events
         let mut events = Vec::new();
         while let Ok(ev) = self.lsp.event_rx.try_recv() {
             events.push(ev);
+        }
+        if !events.is_empty() {
+            changed = true;
         }
         for ev in events {
             match ev {
@@ -379,6 +385,7 @@ impl App {
         if let Some(due) = self.pending_semantic_at {
             if Instant::now() >= due {
                 self.pending_semantic_at = None;
+                changed = true;
                 let path_opt = self.active_buffer_mut().path.clone();
                 if let Some(path) = path_opt {
                     if let Some(lang) = LanguageId::from_path(&path) {
@@ -417,6 +424,7 @@ impl App {
         if let (Some((mx, my)), Some(since)) = (self.hover_mouse_pos, self.hover_mouse_since) {
             if since.elapsed() >= Duration::from_millis(350) {
                 self.hover_mouse_since = None;
+                changed = true;
                 if self.palette.is_none() && self.completion_popup.is_none() {
                     self.request_hover_at_screen(mx, my);
                 }
@@ -443,6 +451,13 @@ impl App {
                 }
             }
         }
+
+        if let Some(ref term) = self.terminal {
+            if term.take_dirty() {
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn persist_on_clean_exit(&mut self) {

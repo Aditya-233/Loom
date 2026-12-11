@@ -310,6 +310,52 @@ impl App {
         }
     }
 
+
+    pub fn adjust_terminal_height(&mut self, delta_pct: i16) {
+        if !self.terminal_open {
+            return;
+        }
+        let next = (self.config.terminal_height_pct as i16 + delta_pct).clamp(15, 85) as u16;
+        self.config.terminal_height_pct = next;
+    }
+
+    pub fn run_task(&mut self, index: usize) {
+        let (active_path, is_dirty) = {
+            let b = self.active_buffer_mut();
+            (b.path.clone(), b.is_dirty())
+        };
+        if active_path.is_some() && is_dirty {
+            self.save_active_buffer();
+        }
+        let tasks = crate::services::tasks::load_tasks();
+        let Some(task) = tasks.get(index).or_else(|| tasks.first()) else {
+            self.status_message = Some("No tasks configured in tasks.json".into());
+            return;
+        };
+        let cmd_line = crate::services::tasks::build_task_shell_line(
+            task,
+            active_path.as_deref(),
+            &self.cwd,
+        );
+        if self.terminal.is_none() {
+            match crate::services::terminal::EmbeddedTerminal::spawn(&self.cwd, 12, 80) {
+                Ok(t) => self.terminal = Some(t),
+                Err(e) => {
+                    self.status_message = Some(format!("Terminal error: {}", e));
+                    return;
+                }
+            }
+        }
+        if task.reveal.as_deref() != Some("never") {
+            self.terminal_open = true;
+            self.focus = Focus::Terminal;
+        }
+        if let Some(ref mut term) = self.terminal {
+            term.send_line(&cmd_line);
+        }
+        self.status_message = Some(format!("Running task: {}", task.label));
+    }
+
     pub fn toggle_terminal(&mut self) {
         if self.terminal_open {
             self.terminal_open = false;
@@ -441,6 +487,7 @@ impl App {
                 };
             }
             "toggle_terminal" => self.toggle_terminal(),
+            "run_task" => self.run_task(0),
             "toggle_wrap" => {
                 self.config.soft_wrap = !self.config.soft_wrap;
                 self.status_message = Some(if self.config.soft_wrap {
