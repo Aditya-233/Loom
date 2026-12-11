@@ -8,6 +8,7 @@ pkgbase = loom
 	makedepends = cargo
 	depends = gcc-libs
 	options = !lto
+	options = !debug
 	source = loom-0.1.0.tar.gz::https://github.com/Aditya-233/Loom/archive/refs/tags/v0.1.0.tar.gz
 	sha256sums = 9e32124204f2233e5686c730ef9dc673cf1aac6fc2a51fb73a1b2f3474869e91
 

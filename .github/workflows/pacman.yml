@@ -90,14 +90,14 @@ jobs:
               # Run makepkg: downloads the tagged source tarball, verifies SHA256, builds with Cargo
               su builder -c "makepkg -s --noconfirm --clean"
 
-              # Move built package to repo directory
-              cp -f /build/loom-*.pkg.tar.zst /repo/
+              # Move built package to repo directory (loom-[0-9]* excludes any -debug package)
+              cp -f /build/loom-[0-9]*.pkg.tar.zst /repo/
               chown -R root:root /repo
 
               # Update Pacman database
               cd /repo
-              PKG_FILE=$(ls loom-*.pkg.tar.zst | sort -V | tail -n 1)
-              repo-remove custom-loom.db.tar.gz loom || true
+              PKG_FILE=$(ls loom-[0-9]*.pkg.tar.zst | sort -V | tail -n 1)
+              repo-remove custom-loom.db.tar.gz loom loom-debug || true
               repo-add -R custom-loom.db.tar.gz "${PKG_FILE}"
 
               rm -f custom-loom.db custom-loom.files
