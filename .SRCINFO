@@ -10,6 +10,6 @@ pkgbase = loom
 	options = !lto
 	options = !debug
 	source = loom-0.1.4.tar.gz::https://github.com/Aditya-233/Loom/archive/refs/tags/v0.1.4.tar.gz
-	sha256sums = SKIP
+	sha256sums = a53ba37f4a19f6e3275cdffea646a47743871db296472a5d6a54edb6b8c2186f
 
 pkgname = loom
