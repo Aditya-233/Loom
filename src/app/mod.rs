@@ -6,7 +6,7 @@ use crate::clipboard::Clipboard;
 use crate::config::Config;
 use crate::search::{list_project_files, SearchMatch};
 use crate::services::git::{compute_diff_gutter, current_branch, GutterChange};
-use crate::services::lsp::{Diagnostic, LspEvent, LspManager};
+use crate::services::lsp::{Diagnostic, LspEvent, LspManager, SemanticToken};
 use crate::services::session::{
     clear_all_recovery, load_all_recovery, load_session, save_session, write_recovery,
     RecoveryEntry, SavedBufferEntry, WorkspaceSession,
@@ -62,6 +62,9 @@ pub struct App {
     pub syntax_cache: HashMap<usize, SyntaxCacheEntry>,
     pub lsp: LspManager,
     pub diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
+    pub diagnostics_by_server: HashMap<(PathBuf, String), Vec<Diagnostic>>,
+    pub semantic_tokens: HashMap<PathBuf, Vec<SemanticToken>>,
+    pub pending_semantic_at: Option<Instant>,
     pub git_branch: Option<String>,
     pub git_gutters: HashMap<usize, HashMap<usize, GutterChange>>,
     pub project_files: Vec<PathBuf>,
@@ -96,7 +99,7 @@ impl App {
         let file_tree = FileTree::new(cwd.clone());
         let git_branch = current_branch(&cwd);
         let project_files = list_project_files(&cwd, 15_000);
-        let lsp = LspManager::new(config.lsp.clone(), cwd.clone());
+        let lsp = LspManager::new(config.lsp.clone(), config.extra_lsp.clone(), cwd.clone());
         let file_launch = !cli_files.is_empty();
 
         let mut app = Self {
@@ -125,6 +128,9 @@ impl App {
             syntax_cache: HashMap::new(),
             lsp,
             diagnostics: HashMap::new(),
+            diagnostics_by_server: HashMap::new(),
+            semantic_tokens: HashMap::new(),
+            pending_semantic_at: None,
             git_branch,
             git_gutters: HashMap::new(),
             project_files,
@@ -290,8 +296,18 @@ impl App {
         }
         for ev in events {
             match ev {
-                LspEvent::Diagnostics { path, items } => {
-                    self.diagnostics.insert(path, items);
+                LspEvent::Diagnostics { server, path, items } => {
+                    self.diagnostics_by_server.insert((path.clone(), server), items);
+                    let mut merged = Vec::new();
+                    for ((p, _), ds) in &self.diagnostics_by_server {
+                        if p == &path {
+                            merged.extend(ds.iter().cloned());
+                        }
+                    }
+                    self.diagnostics.insert(path, merged);
+                }
+                LspEvent::SemanticTokens { path, tokens } => {
+                    self.semantic_tokens.insert(path, tokens);
                 }
                 LspEvent::Hover { text } => {
                     self.hover_text = Some(text);
@@ -351,9 +367,23 @@ impl App {
                     for (lang_id, path, text) in to_open {
                         self.lsp.did_open(&lang_id, &path, &text);
                     }
+                    self.pending_semantic_at = Some(Instant::now() + Duration::from_millis(400));
                 }
                 LspEvent::Status(msg) => {
                     self.status_message = Some(msg);
+                }
+            }
+        }
+
+        // 1c. Debounced LSP semantic tokens refresh
+        if let Some(due) = self.pending_semantic_at {
+            if Instant::now() >= due {
+                self.pending_semantic_at = None;
+                let path_opt = self.active_buffer_mut().path.clone();
+                if let Some(path) = path_opt {
+                    if let Some(lang) = LanguageId::from_path(&path) {
+                        self.lsp.request_semantic_tokens(lang.lsp_id(), &path);
+                    }
                 }
             }
         }

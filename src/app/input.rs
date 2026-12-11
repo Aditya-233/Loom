@@ -253,6 +253,8 @@ impl App {
             KeyCode::Right => self.move_cursors_horizontal(true, ctrl || alt, shift),
             KeyCode::Up => self.move_cursors_vertical(-1, shift),
             KeyCode::Down => self.move_cursors_vertical(1, shift),
+            KeyCode::PageUp if ctrl => self.switch_tab(-1),
+            KeyCode::PageDown if ctrl => self.switch_tab(1),
             KeyCode::PageUp => self.move_cursors_vertical(-20, shift),
             KeyCode::PageDown => self.move_cursors_vertical(20, shift),
             KeyCode::Home => self.move_cursors_home_end(false, shift),
@@ -276,6 +278,10 @@ impl App {
                 self.active_buffer_mut().delete_forward_at_cursors();
                 self.notify_active_buffer_changed();
             }
+            KeyCode::Char('l') if ctrl => self.active_buffer_mut().select_current_line(),
+            KeyCode::Tab if ctrl && shift => self.switch_tab(-1),
+            KeyCode::BackTab if ctrl => self.switch_tab(-1),
+            KeyCode::Tab if ctrl => self.switch_tab(1),
             KeyCode::Tab => {
                 let indent = if self.config.insert_spaces {
                     " ".repeat(self.config.tab_size)

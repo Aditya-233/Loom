@@ -88,6 +88,25 @@ impl App {
         }
     }
 
+    pub fn switch_tab(&mut self, delta: isize) {
+        if self.buffers.len() <= 1 {
+            return;
+        }
+        let cur_bid = self.active_buffer_id();
+        let cur_idx = self
+            .buffers
+            .iter()
+            .position(|b| b.id == cur_bid)
+            .unwrap_or(0);
+        let len = self.buffers.len() as isize;
+        let next_idx = ((cur_idx as isize + delta).rem_euclid(len)) as usize;
+        let next_bid = self.buffers[next_idx].id;
+        if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
+            pane.buffer_id = next_bid;
+        }
+        self.pending_semantic_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+    }
+
     pub fn close_buffer(&mut self, bid: usize) {
         if self.buffers.len() <= 1 {
             self.should_quit = true;
@@ -123,6 +142,7 @@ impl App {
             }
         }
         self.refresh_git_gutter(bid);
+        self.pending_semantic_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
     }
 
     pub fn insert_newline(&mut self) {

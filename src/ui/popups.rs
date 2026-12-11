@@ -32,8 +32,20 @@ impl CompletionPopup {
         if self.items.is_empty() {
             return;
         }
-        let w = 42u16.min(screen.width.saturating_sub(2));
-        let h = (self.items.len().min(8) as u16) + 2;
+        let max_item_len = self
+            .items
+            .iter()
+            .take(12)
+            .map(|it| {
+                it.label.chars().count()
+                    + it.detail.as_ref().map_or(0, |d| d.chars().count() + 2)
+            })
+            .max()
+            .unwrap_or(44) as u16;
+        let w = (max_item_len + 4)
+            .clamp(52, 76)
+            .min(screen.width.saturating_sub(2));
+        let h = (self.items.len().min(10) as u16) + 2;
         let x = anchor_x.min(screen.x + screen.width.saturating_sub(w));
         let y = if anchor_y + 1 + h <= screen.y + screen.height {
             anchor_y + 1
@@ -72,11 +84,31 @@ impl CompletionPopup {
             for cx in inner.x..inner.x + inner.width {
                 buf[(cx, inner.y + row as u16)].set_style(style);
             }
-            let text = match &item.detail {
-                Some(d) => format!("{}  {}", item.label, d),
-                None => item.label.clone(),
-            };
-            buf.set_stringn(inner.x, inner.y + row as u16, &text, inner.width as usize, style);
+            let label_w = item.label.chars().count();
+            buf.set_stringn(
+                inner.x,
+                inner.y + row as u16,
+                &item.label,
+                inner.width as usize,
+                style,
+            );
+            if let Some(ref d) = item.detail {
+                let rem = (inner.width as usize).saturating_sub(label_w + 2);
+                if rem >= 4 {
+                    let detail_style = if idx == self.selected {
+                        style
+                    } else {
+                        style.fg(theme.tab_inactive_fg)
+                    };
+                    buf.set_stringn(
+                        inner.x + (label_w + 2) as u16,
+                        inner.y + row as u16,
+                        d,
+                        rem,
+                        detail_style,
+                    );
+                }
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 use crate::buffer::TextBuffer;
 use crate::search::SearchMatch;
 use crate::services::git::GutterChange;
-use crate::services::lsp::{DiagSeverity, Diagnostic};
+use crate::services::lsp::{DiagSeverity, Diagnostic, SemanticToken};
 use crate::syntax::{edit_helpers::find_matching_bracket, HighlightSpan, SyntaxEngine};
 use crate::theme::Theme;
 use crate::ui::splits::Pane;
@@ -43,6 +43,7 @@ pub struct PaneRenderCtx<'a> {
     pub syntax_base_byte: usize,
     pub git_gutter: Option<&'a HashMap<usize, GutterChange>>,
     pub diagnostics: Option<&'a [Diagnostic]>,
+    pub semantic_tokens: Option<&'a [SemanticToken]>,
     pub search_matches: &'a [SearchMatch],
     pub active_match: Option<usize>,
 }
@@ -165,6 +166,12 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
     let bracket_pair = find_matching_bracket(ctx.buffer, primary_pos);
 
     // Index diagnostics by line (keeping all diagnostics on each line for underlines + inline badges)
+    let mut sem_by_line: HashMap<usize, Vec<&SemanticToken>> = HashMap::new();
+    if let Some(toks) = ctx.semantic_tokens {
+        for t in toks {
+            sem_by_line.entry(t.line).or_default().push(t);
+        }
+    }
     let mut diags_by_line: HashMap<usize, Vec<&Diagnostic>> = HashMap::new();
     if let Some(diags) = ctx.diagnostics {
         for d in diags {
@@ -284,6 +291,17 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
                             ctx.syntax_spans,
                             ctx.theme,
                         );
+                        let line_byte_col = seg.byte_start + rel_b;
+                        if let Some(stoks) = sem_by_line.get(&logical_line) {
+                            for st in stoks {
+                                if line_byte_col >= st.col && line_byte_col < st.col + st.len {
+                                    if let Some(sem_fg) = semantic_color_for(&st.token_type, ctx.theme) {
+                                        fg = sem_fg;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                         let mut bg = if is_current_line && ctx.focused {
                             ctx.theme.current_line_bg
                         } else {
@@ -324,10 +342,6 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
                             if c.pos == abs_byte {
                                 if ci == primary_idx {
                                     cursor_screen_pos = Some((x, y));
-                                    if ctx.focused {
-                                        bg = ctx.theme.cursor_bg;
-                                        fg = ctx.theme.cursor_fg;
-                                    }
                                 } else if ctx.focused {
                                     bg = ctx.theme.secondary_cursor_bg;
                                     fg = ctx.theme.cursor_fg;
@@ -336,7 +350,6 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
                         }
 
                         // Diagnostic underline if this character lies inside a diagnostic range
-                        let line_byte_col = seg.byte_start + rel_b;
                         let diag_underline = diags_by_line
                             .get(&logical_line)
                             .and_then(|ds| {
@@ -393,12 +406,6 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
                             let x = text_area.x + dc as u16;
                             if ci == primary_idx {
                                 cursor_screen_pos = Some((x, y));
-                                if ctx.focused {
-                                    out[(x, y)]
-                                        .set_symbol(" ")
-                                        .set_bg(ctx.theme.cursor_bg)
-                                        .set_fg(ctx.theme.cursor_fg);
-                                }
                             } else if ctx.focused {
                                 out[(x, y)]
                                     .set_symbol(" ")
@@ -513,5 +520,26 @@ fn diag_bg(s: DiagSeverity, theme: &Theme) -> ratatui::style::Color {
         DiagSeverity::Error => theme.diag_error_bg,
         DiagSeverity::Warning => theme.diag_warning_bg,
         DiagSeverity::Info => theme.diag_info_bg,
+    }
+}
+
+fn semantic_color_for(token_type: &str, theme: &Theme) -> Option<ratatui::style::Color> {
+    match token_type {
+        "namespace" | "type" | "class" | "enum" | "interface" | "struct" | "typeParameter" => {
+            Some(theme.syn_type)
+        }
+        "parameter" => Some(theme.syn_parameter),
+        "variable" => Some(theme.fg),
+        "property" => Some(theme.syn_property),
+        "enumMember" | "macro" => Some(theme.syn_constant),
+        "function" | "method" => Some(theme.syn_function),
+        "keyword" | "modifier" => Some(theme.syn_keyword),
+        "comment" => Some(theme.syn_comment),
+        "string" => Some(theme.syn_string),
+        "number" => Some(theme.syn_number),
+        "regexp" => Some(theme.syn_variable_special),
+        "operator" => Some(theme.syn_operator),
+        "decorator" => Some(theme.syn_attribute),
+        _ => None,
     }
 }

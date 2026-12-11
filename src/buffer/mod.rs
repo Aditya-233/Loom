@@ -551,6 +551,38 @@ impl TextBuffer {
         }
     }
 
+    /// VS Code Ctrl+L: select the entire current line (and extend to next line if already selected).
+    pub fn select_current_line(&mut self) {
+        self.cursors.collapse_to_primary();
+        let c = *self.cursors.primary();
+        let (sel_start, sel_end) = if let Some((s, e)) = c.selection() {
+            let cur_line_start = self.line_start_at(s);
+            if s == cur_line_start && e > s {
+                // Already selecting from line start: extend to include the next line
+                let next_end = if e < self.byte_len() {
+                    let le = self.line_end_at(e);
+                    if le < self.byte_len() { le + 1 } else { le }
+                } else {
+                    e
+                };
+                (s, next_end)
+            } else {
+                let ls = self.line_start_at(c.pos);
+                let le = self.line_end_at(c.pos);
+                let end = if le < self.byte_len() { le + 1 } else { le };
+                (ls, end)
+            }
+        } else {
+            let ls = self.line_start_at(c.pos);
+            let le = self.line_end_at(c.pos);
+            let end = if le < self.byte_len() { le + 1 } else { le };
+            (ls, end)
+        };
+        let p = self.cursors.primary_mut();
+        p.anchor = Some(sel_start);
+        p.pos = sel_end;
+    }
+
     pub fn delete_word_backward_at_cursors(&mut self) {
         if self.read_only {
             return;
@@ -1059,6 +1091,16 @@ mod tests {
         assert!(!buf.is_dirty());
         assert!(buf.redo());
         assert_eq!(buf.full_text(), "hello loom world\nsecond line");
+    }
+
+    #[test]
+    fn select_current_line_and_extend() {
+        let mut buf = TextBuffer::from_string(1, "first\nsecond\nthird".into());
+        buf.cursors.primary_mut().move_to(2, false);
+        buf.select_current_line();
+        assert_eq!(buf.cursors.primary().selection(), Some((0, 6)));
+        buf.select_current_line();
+        assert_eq!(buf.cursors.primary().selection(), Some((0, 13)));
     }
 
     #[test]

@@ -33,15 +33,24 @@ pub struct CompletionItem {
     pub detail: Option<String>,
 }
 
-/// Expand an LSP snippet string (e.g. `vector<${1:Tp}>` or `func($1)`) into
-/// `(expanded_text, cursor_byte_offset_within_expanded)`.
-/// For a single placeholder (like `vector<${1:typename Tp}>`), the placeholder text is
-/// cleared so the cursor lands cleanly at `vector<|>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticToken {
+    pub line: usize,
+    pub col: usize,
+    pub len: usize,
+    pub token_type: String,
+}
+
+/// Expand an LSP snippet string (e.g. `vector<${1:Tp}>` or `min_element(${1:first}, ${2:last})`)
+/// into `(expanded_text, cursor_byte_offset_within_expanded)`.
+/// Placeholders are cleared AND comma separators between empty placeholders are collapsed,
+/// so `min_element(${1:a}, ${2:b}, ${3:c})` becomes `min_element()` with cursor at `min_element(|)`.
 pub fn expand_snippet(raw: &str) -> (String, usize) {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut first_tabstop: Option<usize> = None;
     let mut final_tabstop: Option<usize> = None;
+    let mut last_was_placeholder = false;
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -49,6 +58,7 @@ pub fn expand_snippet(raw: &str) -> (String, usize) {
             let next = bytes[i + 1];
             if matches!(next, b'$' | b'}' | b'\\') {
                 out.push(next as char);
+                last_was_placeholder = false;
                 i += 2;
                 continue;
             }
@@ -65,10 +75,10 @@ pub fn expand_snippet(raw: &str) -> (String, usize) {
                 } else if first_tabstop.is_none() {
                     first_tabstop = Some(out.len());
                 }
+                last_was_placeholder = true;
                 i = j;
                 continue;
             } else if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                // Find matching '}' handling nested braces
                 let mut j = i + 2;
                 let mut depth = 1usize;
                 while j < bytes.len() && depth > 0 {
@@ -91,13 +101,29 @@ pub fn expand_snippet(raw: &str) -> (String, usize) {
                 } else if first_tabstop.is_none() {
                     first_tabstop = Some(out.len());
                 }
-                // Intentionally leave placeholder empty so `vector<${1:Tp}>` -> `vector<|>`
+                last_was_placeholder = true;
                 i = j;
                 continue;
             }
         }
+
+        // Collapse `, ` separators between stripped placeholders so `fun(${1:a}, ${2:b})` -> `fun()`
+        if last_was_placeholder && bytes[i] == b',' {
+            let mut k = i + 1;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                k += 1;
+            }
+            if k < bytes.len() && matches!(bytes[k], b'$' | b')' | b'>' | b']') {
+                i = k;
+                continue;
+            }
+        }
+
         let ch = raw[i..].chars().next().unwrap();
         out.push(ch);
+        if !ch.is_ascii_whitespace() {
+            last_was_placeholder = false;
+        }
         i += ch.len_utf8();
     }
 
@@ -117,6 +143,7 @@ pub struct TextEdit {
 #[derive(Debug, Clone)]
 pub enum LspEvent {
     Diagnostics {
+        server: String,
         path: PathBuf,
         items: Vec<Diagnostic>,
     },
@@ -135,24 +162,34 @@ pub enum LspEvent {
         path: PathBuf,
         edits: Vec<TextEdit>,
     },
-    ServerInstalled { group: String },
+    SemanticTokens {
+        path: PathBuf,
+        tokens: Vec<SemanticToken>,
+    },
+    ServerInstalled {
+        group: String,
+    },
     Status(String),
 }
 
 #[derive(Debug, Clone)]
 enum PendingKind {
+    Initialize,
     Hover,
     Definition,
     Completion,
     Formatting(PathBuf),
+    SemanticTokens(PathBuf),
 }
 
 struct LspServer {
+    name: String,
     _child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     next_id: i64,
     pending_tx: Sender<(i64, PendingKind)>,
     opened_docs: HashMap<PathBuf, i64>,
+    semantic_legend: Arc<Mutex<Vec<String>>>,
 }
 
 impl LspServer {
@@ -175,6 +212,10 @@ impl LspServer {
         let stdout = child.stdout.take().ok_or("Missing LSP stdout")?;
         let (pending_tx, pending_rx) = mpsc::channel::<(i64, PendingKind)>();
         let stdin_for_reader = Arc::clone(&stdin);
+        let semantic_legend = Arc::new(Mutex::new(Vec::<String>::new()));
+        let legend_for_reader = Arc::clone(&semantic_legend);
+        let server_name = cfg.command.clone();
+        let server_name_for_reader = server_name.clone();
 
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -189,16 +230,25 @@ impl LspServer {
                 while let Ok((id, kind)) = pending_rx.try_recv() {
                     pending.insert(id, kind);
                 }
-                handle_incoming_rpc(msg, &mut pending, &event_tx, &stdin_for_reader);
+                handle_incoming_rpc(
+                    msg,
+                    &server_name_for_reader,
+                    &mut pending,
+                    &event_tx,
+                    &stdin_for_reader,
+                    &legend_for_reader,
+                );
             }
         });
 
         let mut server = Self {
+            name: server_name,
             _child: child,
             stdin,
             next_id: 1,
             pending_tx,
             opened_docs: HashMap::new(),
+            semantic_legend,
         };
 
         let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -208,6 +258,7 @@ impl LspServer {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "workspace".into());
         let init_id = server.alloc_id();
+        let _ = server.pending_tx.send((init_id, PendingKind::Initialize));
         let _ = server.send_raw(&json!({
             "jsonrpc": "2.0",
             "id": init_id,
@@ -238,6 +289,26 @@ impl LspServer {
                         "formatting": {},
                         "publishDiagnostics": {
                             "relatedInformation": true
+                        },
+                        "semanticTokens": {
+                            "dynamicRegistration": false,
+                            "requests": {
+                                "range": false,
+                                "full": { "delta": false }
+                            },
+                            "tokenTypes": [
+                                "namespace", "type", "class", "enum", "interface", "struct",
+                                "typeParameter", "parameter", "variable", "property", "enumMember",
+                                "event", "function", "method", "macro", "keyword", "modifier",
+                                "comment", "string", "number", "regexp", "operator", "decorator"
+                            ],
+                            "tokenModifiers": [
+                                "declaration", "definition", "readonly", "static", "deprecated",
+                                "abstract", "async", "modification", "documentation", "defaultLibrary"
+                            ],
+                            "formats": ["relative"],
+                            "overlappingTokenSupport": false,
+                            "multilineTokenSupport": false
                         }
                     }
                 }
@@ -261,6 +332,13 @@ impl LspServer {
     fn send_raw(&mut self, value: &Value) -> std::io::Result<()> {
         write_rpc_message(&self.stdin, value)
     }
+
+    fn supports_semantic_tokens(&self) -> bool {
+        self.semantic_legend
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+    }
 }
 
 fn write_rpc_message(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> std::io::Result<()> {
@@ -274,25 +352,47 @@ fn write_rpc_message(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> std::io::
     Ok(())
 }
 
-/// Manages at most one lightweight stdio LSP server per language ID.
+/// Manages one or more lightweight stdio LSP servers per language ID (Zed-style multi-server).
 pub struct LspManager {
-    configs: HashMap<String, LspServerConfig>,
+    configs: HashMap<String, Vec<LspServerConfig>>,
     root: PathBuf,
-    servers: HashMap<String, LspServer>,
-    failed_langs: HashMap<String, String>,
+    servers: HashMap<String, Vec<LspServer>>,
+    failed_servers: HashSet<String>,
     installing_groups: HashSet<String>,
     event_tx: Sender<LspEvent>,
     pub event_rx: Receiver<LspEvent>,
 }
 
 impl LspManager {
-    pub fn new(configs: HashMap<String, LspServerConfig>, root: PathBuf) -> Self {
+    pub fn new(
+        primary_configs: HashMap<String, LspServerConfig>,
+        extra_configs: HashMap<String, Vec<LspServerConfig>>,
+        root: PathBuf,
+    ) -> Self {
         let (event_tx, event_rx) = mpsc::channel();
+        let mut configs: HashMap<String, Vec<LspServerConfig>> = HashMap::new();
+        for (lang, cfg) in primary_configs {
+            let mut list = vec![cfg];
+            // Add Zed-style companion servers per language (only active if installed or auto-installable)
+            for companion in default_companion_servers(&lang) {
+                if !list.iter().any(|c| c.command == companion.command) {
+                    list.push(companion);
+                }
+            }
+            if let Some(extras) = extra_configs.get(&lang) {
+                for ex in extras {
+                    if !list.iter().any(|c| c.command == ex.command) {
+                        list.push(ex.clone());
+                    }
+                }
+            }
+            configs.insert(lang, list);
+        }
         Self {
             configs,
             root,
             servers: HashMap::new(),
-            failed_langs: HashMap::new(),
+            failed_servers: HashSet::new(),
             installing_groups: HashSet::new(),
             event_tx,
             event_rx,
@@ -302,156 +402,201 @@ impl LspManager {
     pub fn mark_installed(&mut self, group: &str) {
         self.installing_groups.remove(group);
         for lang in langs_for_group(group) {
-            self.failed_langs.remove(*lang);
+            if let Some(cfgs) = self.configs.get(*lang) {
+                for cfg in cfgs {
+                    self.failed_servers.remove(&format!("{}:{}", lang, cfg.command));
+                }
+            }
         }
     }
 
-    fn ensure_server(&mut self, lang: &str) -> Option<&mut LspServer> {
-        if self.failed_langs.contains_key(lang) {
-            return None;
-        }
-        if !self.servers.contains_key(lang) {
-            let cfg = self.configs.get(lang)?.clone();
+    fn ensure_servers(&mut self, lang: &str) -> Option<&mut Vec<LspServer>> {
+        let cfgs = self.configs.get(lang)?.clone();
+        let entry = self.servers.entry(lang.to_string()).or_default();
+
+        for (idx, cfg) in cfgs.iter().enumerate() {
             if !cfg.enabled {
-                return None;
+                continue;
             }
-            let Some(bin_path) = resolve_lsp_binary(lang, &cfg) else {
-                // Zed-style on-demand auto-install into ~/.local/share/loom/lsp/
-                if let Some(group) = lsp_group_for_lang(lang) {
-                    if self.installing_groups.insert(group.to_string()) {
-                        let tx = self.event_tx.clone();
-                        let group_owned = group.to_string();
-                        let cache_dir = loom_lsp_cache_dir();
-                        thread::spawn(move || {
-                            auto_install_lsp_group(&group_owned, &cache_dir, &tx);
-                        });
+            if entry.iter().any(|s| s.name == cfg.command) {
+                continue;
+            }
+            let fail_key = format!("{}:{}", lang, cfg.command);
+            if self.failed_servers.contains(&fail_key) {
+                continue;
+            }
+
+            let Some(bin_path) = resolve_lsp_binary(&cfg.command) else {
+                // Only auto-install primary servers or known npm companion servers (eslint)
+                let is_primary = idx == 0;
+                if let Some(group) = lsp_group_for_command(&cfg.command) {
+                    if is_primary || cfg.command == "vscode-eslint-language-server" {
+                        if self.installing_groups.insert(group.to_string()) {
+                            let tx = self.event_tx.clone();
+                            let group_owned = group.to_string();
+                            let cache_dir = loom_lsp_cache_dir();
+                            thread::spawn(move || {
+                                auto_install_lsp_group(&group_owned, &cache_dir, &tx);
+                            });
+                        }
+                    } else {
+                        self.failed_servers.insert(fail_key);
                     }
                 } else {
-                    self.failed_langs
-                        .insert(lang.to_string(), format!("{} not found", cfg.command));
+                    self.failed_servers.insert(fail_key);
                 }
-                return None;
+                continue;
             };
-            match LspServer::spawn(&bin_path, &cfg, &self.root, self.event_tx.clone()) {
+
+            match LspServer::spawn(&bin_path, cfg, &self.root, self.event_tx.clone()) {
                 Ok(srv) => {
-                    let _ = self
-                        .event_tx
-                        .send(LspEvent::Status(format!("LSP: {} ready", cfg.command)));
-                    self.servers.insert(lang.to_string(), srv);
+                    entry.push(srv);
                 }
-                Err(err) => {
-                    self.failed_langs.insert(lang.to_string(), err);
-                    return None;
+                Err(_) => {
+                    self.failed_servers.insert(fail_key);
                 }
             }
         }
-        self.servers.get_mut(lang)
+
+        if entry.is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = entry.iter().map(|s| s.name.as_str()).collect();
+        if names.len() == 1 && entry[0].opened_docs.is_empty() {
+            let _ = self
+                .event_tx
+                .send(LspEvent::Status(format!("LSP: {} ready", names[0])));
+        } else if names.len() > 1 && entry.iter().any(|s| s.opened_docs.is_empty()) {
+            let _ = self
+                .event_tx
+                .send(LspEvent::Status(format!("LSP: {} ready", names.join(" + "))));
+        }
+        Some(entry)
     }
 
     pub fn did_open(&mut self, lang: &str, path: &Path, text: &str) {
-        let Some(srv) = self.ensure_server(lang) else {
+        let Some(srvs) = self.ensure_servers(lang) else {
             return;
         };
-        if srv.opened_docs.contains_key(path) {
-            return;
-        }
-        srv.opened_docs.insert(path.to_path_buf(), 1);
-        let _ = srv.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "method": "textDocument/didOpen",
-            "params": {
-                "textDocument": {
-                    "uri": path_to_uri(path),
-                    "languageId": lang,
-                    "version": 1,
-                    "text": text
-                }
+        let uri = path_to_uri(path);
+        for srv in srvs.iter_mut() {
+            if srv.opened_docs.contains_key(path) {
+                continue;
             }
-        }));
+            srv.opened_docs.insert(path.to_path_buf(), 1);
+            let _ = srv.send_raw(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": lang,
+                        "version": 1,
+                        "text": text
+                    }
+                }
+            }));
+        }
     }
 
     pub fn did_change(&mut self, lang: &str, path: &Path, full_text: &str) {
-        let Some(srv) = self.servers.get_mut(lang) else {
+        let Some(srvs) = self.servers.get_mut(lang) else {
             return;
         };
-        let ver = srv
-            .opened_docs
-            .entry(path.to_path_buf())
-            .and_modify(|v| *v += 1)
-            .or_insert(1);
-        let version = *ver;
-        let _ = srv.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "method": "textDocument/didChange",
-            "params": {
-                "textDocument": { "uri": path_to_uri(path), "version": version },
-                "contentChanges": [{ "text": full_text }]
-            }
-        }));
+        let uri = path_to_uri(path);
+        for srv in srvs.iter_mut() {
+            let ver = srv
+                .opened_docs
+                .entry(path.to_path_buf())
+                .and_modify(|v| *v += 1)
+                .or_insert(1);
+            let version = *ver;
+            let _ = srv.send_raw(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": uri, "version": version },
+                    "contentChanges": [{ "text": full_text }]
+                }
+            }));
+        }
     }
 
     pub fn did_save(&mut self, lang: &str, path: &Path) {
-        let Some(srv) = self.servers.get_mut(lang) else {
+        let Some(srvs) = self.servers.get_mut(lang) else {
             return;
         };
-        let _ = srv.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "method": "textDocument/didSave",
-            "params": {
-                "textDocument": { "uri": path_to_uri(path) }
-            }
-        }));
+        let uri = path_to_uri(path);
+        for srv in srvs.iter_mut() {
+            let _ = srv.send_raw(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": {
+                    "textDocument": { "uri": uri }
+                }
+            }));
+        }
     }
 
     pub fn request_hover(&mut self, lang: &str, path: &Path, line: usize, col: usize) {
-        let Some(srv) = self.ensure_server(lang) else {
+        let Some(srvs) = self.ensure_servers(lang) else {
             return;
         };
-        let id = srv.alloc_id();
-        let _ = srv.pending_tx.send((id, PendingKind::Hover));
-        let _ = srv.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "textDocument/hover",
-            "params": {
-                "textDocument": { "uri": path_to_uri(path) },
-                "position": { "line": line, "character": col }
-            }
-        }));
+        let uri = path_to_uri(path);
+        for srv in srvs.iter_mut() {
+            let id = srv.alloc_id();
+            let _ = srv.pending_tx.send((id, PendingKind::Hover));
+            let _ = srv.send_raw(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line, "character": col }
+                }
+            }));
+        }
     }
 
     pub fn request_definition(&mut self, lang: &str, path: &Path, line: usize, col: usize) {
-        let Some(srv) = self.ensure_server(lang) else {
+        let Some(srvs) = self.ensure_servers(lang) else {
             return;
         };
-        let id = srv.alloc_id();
-        let _ = srv.pending_tx.send((id, PendingKind::Definition));
-        let _ = srv.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "textDocument/definition",
-            "params": {
-                "textDocument": { "uri": path_to_uri(path) },
-                "position": { "line": line, "character": col }
-            }
-        }));
+        let uri = path_to_uri(path);
+        for srv in srvs.iter_mut() {
+            let id = srv.alloc_id();
+            let _ = srv.pending_tx.send((id, PendingKind::Definition));
+            let _ = srv.send_raw(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line, "character": col }
+                }
+            }));
+        }
     }
 
     pub fn request_completion(&mut self, lang: &str, path: &Path, line: usize, col: usize) {
-        let Some(srv) = self.ensure_server(lang) else {
+        let Some(srvs) = self.ensure_servers(lang) else {
             return;
         };
-        let id = srv.alloc_id();
-        let _ = srv.pending_tx.send((id, PendingKind::Completion));
-        let _ = srv.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "textDocument/completion",
-            "params": {
-                "textDocument": { "uri": path_to_uri(path) },
-                "position": { "line": line, "character": col }
-            }
-        }));
+        let uri = path_to_uri(path);
+        // Primary server provides completions first (avoids duplicate spam from linters like ruff/eslint)
+        if let Some(srv) = srvs.first_mut() {
+            let id = srv.alloc_id();
+            let _ = srv.pending_tx.send((id, PendingKind::Completion));
+            let _ = srv.send_raw(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line, "character": col }
+                }
+            }));
+        }
     }
 
     pub fn request_formatting(
@@ -461,25 +606,86 @@ impl LspManager {
         tab_size: usize,
         insert_spaces: bool,
     ) {
-        let Some(srv) = self.ensure_server(lang) else {
+        let Some(srvs) = self.ensure_servers(lang) else {
             return;
         };
-        let id = srv.alloc_id();
-        let _ = srv
-            .pending_tx
-            .send((id, PendingKind::Formatting(path.to_path_buf())));
-        let _ = srv.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "textDocument/formatting",
-            "params": {
-                "textDocument": { "uri": path_to_uri(path) },
-                "options": {
-                    "tabSize": tab_size,
-                    "insertSpaces": insert_spaces
+        let uri = path_to_uri(path);
+        // Prefer formatter companion (e.g. ruff for Python) if present, else primary server
+        let target_idx = srvs
+            .iter()
+            .position(|s| s.name == "ruff")
+            .unwrap_or(0);
+        if let Some(srv) = srvs.get_mut(target_idx) {
+            let id = srv.alloc_id();
+            let _ = srv
+                .pending_tx
+                .send((id, PendingKind::Formatting(path.to_path_buf())));
+            let _ = srv.send_raw(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "options": {
+                        "tabSize": tab_size,
+                        "insertSpaces": insert_spaces
+                    }
                 }
+            }));
+        }
+    }
+
+    pub fn request_semantic_tokens(&mut self, lang: &str, path: &Path) {
+        let Some(srvs) = self.servers.get_mut(lang) else {
+            return;
+        };
+        let uri = path_to_uri(path);
+        for srv in srvs.iter_mut() {
+            if !srv.supports_semantic_tokens() {
+                continue;
             }
-        }));
+            let id = srv.alloc_id();
+            let _ = srv
+                .pending_tx
+                .send((id, PendingKind::SemanticTokens(path.to_path_buf())));
+            let _ = srv.send_raw(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/semanticTokens/full",
+                "params": {
+                    "textDocument": { "uri": uri }
+                }
+            }));
+            break;
+        }
+    }
+}
+
+fn default_companion_servers(lang: &str) -> Vec<LspServerConfig> {
+    match lang {
+        "python" => vec![LspServerConfig {
+            command: "ruff".into(),
+            args: vec!["server".into()],
+            enabled: true,
+        }],
+        "javascript" | "typescript" | "tsx" => vec![
+            LspServerConfig {
+                command: "vscode-eslint-language-server".into(),
+                args: vec!["--stdio".into()],
+                enabled: true,
+            },
+            LspServerConfig {
+                command: "tailwindcss-language-server".into(),
+                args: vec!["--stdio".into()],
+                enabled: true,
+            },
+        ],
+        "html" | "css" => vec![LspServerConfig {
+            command: "tailwindcss-language-server".into(),
+            args: vec!["--stdio".into()],
+            enabled: true,
+        }],
+        _ => Vec::new(),
     }
 }
 
@@ -496,48 +702,71 @@ fn read_rpc_message<R: BufRead>(reader: &mut R) -> Option<Value> {
         if line.is_empty() {
             break;
         }
-        if let Some(val) = line
-            .strip_prefix("Content-Length:")
-            .or_else(|| line.strip_prefix("content-length:"))
-        {
-            content_len = val.trim().parse::<usize>().ok();
+        if let Some(rest) = line.strip_prefix("Content-Length:") {
+            content_len = rest.trim().parse::<usize>().ok();
         }
     }
     let len = content_len?;
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).ok()?;
-    serde_json::from_slice(&buf).ok()
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).ok()?;
+    serde_json::from_slice(&body).ok()
 }
 
 fn handle_incoming_rpc(
     msg: Value,
+    server_name: &str,
     pending: &mut HashMap<i64, PendingKind>,
     tx: &Sender<LspEvent>,
     stdin: &Arc<Mutex<ChildStdin>>,
+    semantic_legend: &Arc<Mutex<Vec<String>>>,
 ) {
-    if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
-        // Server-initiated request (has both `method` and `id`) — must reply so LSPs don't stall
-        if let Some(req_id) = msg.get("id") {
-            let result = match method {
-                "workspace/configuration" => {
-                    let count = msg["params"]["items"]
-                        .as_array()
-                        .map_or(0, |a| a.len());
-                    Value::Array(vec![Value::Null; count])
-                }
-                _ => Value::Null,
-            };
-            let _ = write_rpc_message(
-                stdin,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": result
-                }),
-            );
-            return;
+    // Handle server-initiated requests (both "id" and "method" present)
+    if let (Some(req_id), Some(method)) = (msg.get("id"), msg.get("method").and_then(|v| v.as_str()))
+    {
+        match method {
+            "workspace/configuration" => {
+                let count = msg
+                    .pointer("/params/items")
+                    .and_then(|v| v.as_array())
+                    .map_or(1, |a| a.len());
+                let results = vec![json!({}); count];
+                let _ = write_rpc_message(
+                    stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": results
+                    }),
+                );
+            }
+            "client/registerCapability"
+            | "client/unregisterCapability"
+            | "window/workDoneProgress/create"
+            | "workspace/semanticTokens/refresh" => {
+                let _ = write_rpc_message(
+                    stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": Value::Null
+                    }),
+                );
+            }
+            _ => {
+                let _ = write_rpc_message(
+                    stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": Value::Null
+                    }),
+                );
+            }
         }
+        return;
+    }
 
+    if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
         if method == "textDocument/publishDiagnostics" {
             if let Some(params) = msg.get("params") {
                 if let Some(uri) = params.get("uri").and_then(|v| v.as_str()) {
@@ -545,57 +774,59 @@ fn handle_incoming_rpc(
                         let mut items = Vec::new();
                         if let Some(arr) = params.get("diagnostics").and_then(|v| v.as_array()) {
                             for d in arr {
-                                let line = d["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
-                                let col = d["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
-                                let end_line = d["range"]["end"]["line"].as_u64().unwrap_or(line as u64) as usize;
-                                let end_col = d["range"]["end"]["character"].as_u64().unwrap_or((col + 1) as u64) as usize;
+                                let range = &d["range"];
+                                let line = range["start"]["line"].as_u64().unwrap_or(0) as usize;
+                                let col =
+                                    range["start"]["character"].as_u64().unwrap_or(0) as usize;
+                                let end_line =
+                                    range["end"]["line"].as_u64().unwrap_or(line as u64) as usize;
+                                let end_col =
+                                    range["end"]["character"].as_u64().unwrap_or(col as u64)
+                                        as usize;
                                 let sev = match d["severity"].as_u64().unwrap_or(1) {
                                     1 => DiagSeverity::Error,
                                     2 => DiagSeverity::Warning,
                                     _ => DiagSeverity::Info,
                                 };
-                                let message = d["message"].as_str().unwrap_or("").to_string();
-                                if !items
-                                    .iter()
-                                    .any(|x: &Diagnostic| x.line == line && x.col == col && x.message == message)
-                                {
-                                    items.push(Diagnostic {
-                                        line,
-                                        col,
-                                        end_line,
-                                        end_col,
-                                        severity: sev,
-                                        message,
-                                    });
-                                }
+                                let message =
+                                    d["message"].as_str().unwrap_or("").to_string();
+                                items.push(Diagnostic {
+                                    line,
+                                    col,
+                                    end_line,
+                                    end_col,
+                                    severity: sev,
+                                    message,
+                                });
                                 if let Some(rel_arr) =
                                     d.get("relatedInformation").and_then(|v| v.as_array())
                                 {
                                     for rel in rel_arr {
-                                        let rel_uri = rel["location"]["uri"].as_str().unwrap_or("");
+                                        let rel_uri = rel
+                                            .pointer("/location/uri")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
                                         if uri_to_path(rel_uri).as_ref() == Some(&path) {
-                                            let rline = rel["location"]["range"]["start"]["line"]
+                                            let rr = &rel["location"]["range"];
+                                            let rline =
+                                                rr["start"]["line"].as_u64().unwrap_or(0) as usize;
+                                            let rcol = rr["start"]["character"]
                                                 .as_u64()
                                                 .unwrap_or(0)
                                                 as usize;
-                                            let rcol = rel["location"]["range"]["start"]["character"]
-                                                .as_u64()
-                                                .unwrap_or(0)
-                                                as usize;
-                                            let rend_line = rel["location"]["range"]["end"]["line"]
+                                            let rend_line = rr["end"]["line"]
                                                 .as_u64()
                                                 .unwrap_or(rline as u64)
                                                 as usize;
-                                            let rend_col = rel["location"]["range"]["end"]["character"]
+                                            let rend_col = rr["end"]["character"]
                                                 .as_u64()
-                                                .unwrap_or((rcol + 1) as u64)
+                                                .unwrap_or(rcol as u64)
                                                 as usize;
-                                            let rmsg = rel["message"].as_str().unwrap_or("").to_string();
-                                            if !rmsg.is_empty()
-                                                && !items.iter().any(|x: &Diagnostic| {
-                                                    x.line == rline && x.message == rmsg
-                                                })
-                                            {
+                                            let rmsg = rel["message"]
+                                                .as_str()
+                                                .unwrap_or("")
+                                                .to_string();
+                                            if !rmsg.is_empty() {
                                                 items.push(Diagnostic {
                                                     line: rline,
                                                     col: rcol,
@@ -610,7 +841,11 @@ fn handle_incoming_rpc(
                                 }
                             }
                         }
-                        let _ = tx.send(LspEvent::Diagnostics { path, items });
+                        let _ = tx.send(LspEvent::Diagnostics {
+                            server: server_name.to_string(),
+                            path,
+                            items,
+                        });
                     }
                 }
             }
@@ -622,6 +857,20 @@ fn handle_incoming_rpc(
         if let Some(kind) = pending.remove(&id) {
             let result = msg.get("result");
             match kind {
+                PendingKind::Initialize => {
+                    if let Some(types) = result
+                        .and_then(|r| r.pointer("/capabilities/semanticTokensProvider/legend/tokenTypes"))
+                        .and_then(|v| v.as_array())
+                    {
+                        let legend: Vec<String> = types
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect();
+                        if let Ok(mut guard) = semantic_legend.lock() {
+                            *guard = legend;
+                        }
+                    }
+                }
                 PendingKind::Hover => {
                     if let Some(text) = result.and_then(extract_hover_text) {
                         let _ = tx.send(LspEvent::Hover { text });
@@ -646,9 +895,55 @@ fn handle_incoming_rpc(
                         }
                     }
                 }
+                PendingKind::SemanticTokens(path) => {
+                    if let Some(data) = result
+                        .and_then(|r| r.get("data"))
+                        .and_then(|v| v.as_array())
+                    {
+                        let nums: Vec<u32> = data
+                            .iter()
+                            .filter_map(|v| v.as_u64().map(|n| n as u32))
+                            .collect();
+                        let legend = semantic_legend
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let tokens = decode_semantic_tokens(&nums, &legend);
+                        let _ = tx.send(LspEvent::SemanticTokens { path, tokens });
+                    }
+                }
             }
         }
     }
+}
+
+pub fn decode_semantic_tokens(data: &[u32], legend: &[String]) -> Vec<SemanticToken> {
+    let mut out = Vec::with_capacity(data.len() / 5);
+    let mut line = 0usize;
+    let mut col = 0usize;
+    for chunk in data.chunks_exact(5) {
+        let delta_line = chunk[0] as usize;
+        let delta_col = chunk[1] as usize;
+        let len = chunk[2] as usize;
+        let type_idx = chunk[3] as usize;
+        if delta_line > 0 {
+            line += delta_line;
+            col = delta_col;
+        } else {
+            col += delta_col;
+        }
+        if len > 0 {
+            if let Some(tname) = legend.get(type_idx) {
+                out.push(SemanticToken {
+                    line,
+                    col,
+                    len,
+                    token_type: tname.clone(),
+                });
+            }
+        }
+    }
+    out
 }
 
 fn extract_hover_text(val: &Value) -> Option<String> {
@@ -705,7 +1000,12 @@ fn extract_completions(val: &Value) -> Vec<CompletionItem> {
     arr.iter()
         .take(50)
         .filter_map(|item| {
-            let label = item.get("label")?.as_str()?.trim_start_matches('•').trim().to_string();
+            let label = item
+                .get("label")?
+                .as_str()?
+                .trim_start_matches('•')
+                .trim()
+                .to_string();
             let raw_insert = item
                 .get("textEdit")
                 .and_then(|te| te.get("newText"))
@@ -759,7 +1059,6 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(stripped.replace("%20", " ")))
 }
 
-
 pub fn lsp_group_for_lang(lang: &str) -> Option<&'static str> {
     match lang {
         "c" | "cpp" => Some("clangd"),
@@ -770,12 +1069,25 @@ pub fn lsp_group_for_lang(lang: &str) -> Option<&'static str> {
     }
 }
 
+pub fn lsp_group_for_command(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "clangd" => Some("clangd"),
+        "pyright-langserver" => Some("pyright"),
+        "typescript-language-server" => Some("ts"),
+        "vscode-json-language-server"
+        | "vscode-html-language-server"
+        | "vscode-css-language-server"
+        | "vscode-eslint-language-server" => Some("vscode-langservers"),
+        _ => None,
+    }
+}
+
 pub fn langs_for_group(group: &str) -> &'static [&'static str] {
     match group {
         "clangd" => &["c", "cpp"],
         "pyright" => &["python"],
         "ts" => &["javascript", "typescript", "tsx"],
-        "vscode-langservers" => &["json", "html", "css"],
+        "vscode-langservers" => &["json", "html", "css", "javascript", "typescript", "tsx"],
         _ => &[],
     }
 }
@@ -825,33 +1137,28 @@ fn find_cached_clangd(cache_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve_lsp_binary(lang: &str, cfg: &LspServerConfig) -> Option<PathBuf> {
-    // 1. User-installed binary on $PATH (same precedence as Zed's check_if_user_installed)
-    if let Some(found) = which_in_path(&cfg.command) {
+fn resolve_lsp_binary(cmd: &str) -> Option<PathBuf> {
+    if let Some(found) = which_in_path(cmd) {
         return Some(found);
     }
-    // 2. Loom-managed local cache (~/.local/share/loom/lsp/...)
     let cache = loom_lsp_cache_dir();
-    match lang {
-        "c" | "cpp" => find_cached_clangd(&cache),
-        "python" => {
+    match cmd {
+        "clangd" => find_cached_clangd(&cache),
+        "pyright-langserver" => {
             let p = cache.join("pyright/node_modules/.bin/pyright-langserver");
             p.is_file().then_some(p)
         }
-        "javascript" | "typescript" | "tsx" => {
+        "typescript-language-server" => {
             let p = cache.join("ts/node_modules/.bin/typescript-language-server");
             p.is_file().then_some(p)
         }
-        "json" => {
-            let p = cache.join("vscode-langservers/node_modules/.bin/vscode-json-language-server");
-            p.is_file().then_some(p)
-        }
-        "html" => {
-            let p = cache.join("vscode-langservers/node_modules/.bin/vscode-html-language-server");
-            p.is_file().then_some(p)
-        }
-        "css" => {
-            let p = cache.join("vscode-langservers/node_modules/.bin/vscode-css-language-server");
+        "vscode-json-language-server"
+        | "vscode-html-language-server"
+        | "vscode-css-language-server"
+        | "vscode-eslint-language-server" => {
+            let p = cache
+                .join("vscode-langservers/node_modules/.bin")
+                .join(cmd);
             p.is_file().then_some(p)
         }
         _ => None,
@@ -990,5 +1297,29 @@ mod tests {
         let (text2, off2) = expand_snippet("push_back($1)$0");
         assert_eq!(text2, "push_back()");
         assert_eq!(off2, 10);
+
+        // Multi-argument function snippet must collapse `, , ` into `()`
+        let (text3, off3) = expand_snippet("min_element(${1:first}, ${2:last}, ${3:comp})");
+        assert_eq!(text3, "min_element()");
+        assert_eq!(off3, 12);
+
+        let (text4, off4) = expand_snippet("vector<${1:typename Tp}, ${2:typename Alloc}>");
+        assert_eq!(text4, "vector<>");
+        assert_eq!(off4, 7);
+    }
+
+    #[test]
+    fn decodes_lsp_semantic_tokens_deltas() {
+        let legend = vec!["variable".into(), "function".into(), "type".into()];
+        let data = vec![
+            5, 2, 6, 2, 0, // line 5, col 2, len 6, type
+            0, 12, 1, 0, 0, // line 5, col 14, len 1, variable
+            2, 4, 5, 1, 0, // line 7, col 4, len 5, function
+        ];
+        let toks = decode_semantic_tokens(&data, &legend);
+        assert_eq!(toks.len(), 3);
+        assert_eq!(toks[0], SemanticToken { line: 5, col: 2, len: 6, token_type: "type".into() });
+        assert_eq!(toks[1], SemanticToken { line: 5, col: 14, len: 1, token_type: "variable".into() });
+        assert_eq!(toks[2], SemanticToken { line: 7, col: 4, len: 5, token_type: "function".into() });
     }
 }

@@ -9,7 +9,7 @@ use crate::services::lsp::DiagSeverity;
 use crate::syntax::LanguageId;
 use editor_pane::{render_editor_pane, PaneRenderCtx, PaneRenderInfo};
 use popups::{render_hover_popup, render_terminal_pane};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 
@@ -91,6 +91,7 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
         .collect();
 
     let mut active_cursor_screen = (editor_area.x + 4, editor_area.y + 2);
+    let mut hardware_cursor: Option<(u16, u16)> = None;
 
     for (pane_id, rect) in pane_rects {
         let Some(pane) = app.splits.find_pane(pane_id) else {
@@ -118,6 +119,11 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
             .as_ref()
             .and_then(|p| app.diagnostics.get(p))
             .map(|v| v.as_slice());
+        let semantic_tokens = app.buffers[buf_idx]
+            .path
+            .as_ref()
+            .and_then(|p| app.semantic_tokens.get(p))
+            .map(|v| v.as_slice());
 
         let search_matches = if buf_id == active_bid {
             app.search_matches.as_slice()
@@ -141,6 +147,7 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
                 syntax_base_byte: syn_base,
                 git_gutter,
                 diagnostics,
+                semantic_tokens,
                 search_matches,
                 active_match: app.active_match_idx,
             },
@@ -148,6 +155,7 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
         if is_focused {
             if let Some(pos) = info.cursor_screen_pos {
                 active_cursor_screen = pos;
+                hardware_cursor = Some(pos);
             }
         }
         metrics.panes.push(info);
@@ -182,6 +190,14 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
     }
     if let Some(ref palette) = app.palette {
         palette.render(screen, buf, &app.theme, &app.cwd, app.search_matches.len());
+    }
+
+    // Position the real terminal hardware cursor so the user's terminal cursor style
+    // (e.g. blinking beam) renders natively instead of a painted block.
+    if app.focus == Focus::Editor && app.palette.is_none() {
+        if let Some((cx, cy)) = hardware_cursor {
+            frame.set_cursor_position(Position::new(cx, cy));
+        }
     }
 
     metrics

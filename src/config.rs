@@ -18,6 +18,8 @@ pub struct Config {
     pub recovery_interval_secs: u64,
     pub restore_session: bool,
     pub lsp: HashMap<String, LspServerConfig>,
+    #[serde(default)]
+    pub extra_lsp: HashMap<String, Vec<LspServerConfig>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +124,7 @@ impl Default for Config {
             recovery_interval_secs: 5,
             restore_session: true,
             lsp,
+            extra_lsp: HashMap::new(),
         }
     }
 }
