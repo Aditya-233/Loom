@@ -44,7 +44,9 @@ Releasing a new version: bump `pkgver` in the `PKGBUILD`, tag the release
 (`git tag v<version>`), download the GitHub archive tarball for that tag,
 update `sha256sums` in the `PKGBUILD` (or run `updpkgsums`), regenerate
 `.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`), and push to `main`. The
-workflow rebuilds the package and republishes the `repo` release.
+workflow runs on every push to `main`; it rebuilds the package and republishes
+the `repo` release when that version is not yet published (or when forced via
+a manual workflow dispatch).
 
 ## Keybindings (CUA / VS Code)
 
