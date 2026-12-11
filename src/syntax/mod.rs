@@ -8,24 +8,37 @@ use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter}
 
 pub const HIGHLIGHT_NAMES: &[&str] = &[
     "attribute",
+    "charset",
     "comment",
     "constant",
     "constant.builtin",
     "constructor",
+    "delimiter",
+    "embedded",
     "escape",
     "function",
     "function.builtin",
     "function.method",
+    "function.special",
+    "import",
+    "keyframes",
     "keyword",
+    "label",
+    "media",
+    "namespace",
     "number",
     "operator",
     "property",
     "punctuation",
     "punctuation.bracket",
     "punctuation.delimiter",
+    "punctuation.special",
     "string",
     "string.special",
+    "string.special.key",
+    "supports",
     "tag",
+    "tag.error",
     "type",
     "type.builtin",
     "variable",
@@ -140,21 +153,9 @@ impl SyntaxEngine {
         }
     }
 
-    #[allow(dead_code)]
-    fn get_or_init_config(&mut self, lang: LanguageId) -> Option<&HighlightConfiguration> {
-        if !self.configs.contains_key(&lang) {
-            if let Some(mut cfg) = build_config(lang) {
-                cfg.configure(HIGHLIGHT_NAMES);
-                self.configs.insert(lang, cfg);
-            }
-        }
-        self.configs.get(&lang)
-    }
-
     /// Highlight a byte slice (viewport window or whole small buffer).
     /// Returns byte-offset spans relative to `source`.
     pub fn highlight_slice(&mut self, lang: LanguageId, source: &[u8]) -> Vec<HighlightSpan> {
-        // Safety cap: never stall on > 1 MiB or giant single-line blobs
         if source.is_empty() || source.len() > 1024 * 1024 {
             return Vec::new();
         }
@@ -197,20 +198,21 @@ impl SyntaxEngine {
 
     pub fn color_for_token(token_idx: usize, theme: &Theme) -> Color {
         match HIGHLIGHT_NAMES.get(token_idx).copied().unwrap_or("") {
-            "keyword" => theme.syn_keyword,
+            "keyword" | "charset" | "import" | "keyframes" | "media" | "namespace" | "supports"
+            | "function.special" => theme.syn_keyword,
             "string" | "string.special" | "escape" => theme.syn_string,
+            "string.special.key" | "property" => theme.syn_property,
             "comment" => theme.syn_comment,
             "function" | "function.builtin" | "function.method" => theme.syn_function,
             "type" | "type.builtin" | "constructor" => theme.syn_type,
             "number" => theme.syn_number,
             "operator" => theme.syn_operator,
-            "property" => theme.syn_property,
-            "constant" | "constant.builtin" => theme.syn_constant,
-            "tag" => theme.syn_tag,
+            "constant" | "constant.builtin" | "label" => theme.syn_constant,
+            "tag" | "tag.error" => theme.syn_tag,
             "attribute" => theme.syn_attribute,
-            "punctuation" | "punctuation.bracket" | "punctuation.delimiter" => {
-                theme.syn_punctuation
-            }
+            "punctuation" | "punctuation.bracket" | "punctuation.delimiter"
+            | "punctuation.special" | "delimiter" => theme.syn_punctuation,
+            "variable.builtin" => theme.syn_constant,
             _ => theme.fg,
         }
     }
@@ -226,14 +228,16 @@ fn build_config(lang: LanguageId) -> Option<HighlightConfiguration> {
             "",
         )
         .ok(),
-        LanguageId::Cpp => HighlightConfiguration::new(
-            tree_sitter_cpp::LANGUAGE.into(),
-            "cpp",
-            tree_sitter_cpp::HIGHLIGHT_QUERY,
-            "",
-            "",
-        )
-        .ok(),
+        LanguageId::Cpp => {
+            // tree-sitter-cpp's HIGHLIGHT_QUERY is a delta on top of tree-sitter-c
+            let query = format!(
+                "{}\n{}",
+                tree_sitter_c::HIGHLIGHT_QUERY,
+                tree_sitter_cpp::HIGHLIGHT_QUERY
+            );
+            HighlightConfiguration::new(tree_sitter_cpp::LANGUAGE.into(), "cpp", &query, "", "")
+                .ok()
+        }
         LanguageId::Python => HighlightConfiguration::new(
             tree_sitter_python::LANGUAGE.into(),
             "python",
@@ -242,30 +246,53 @@ fn build_config(lang: LanguageId) -> Option<HighlightConfiguration> {
             "",
         )
         .ok(),
-        LanguageId::JavaScript => HighlightConfiguration::new(
-            tree_sitter_javascript::LANGUAGE.into(),
-            "javascript",
-            tree_sitter_javascript::HIGHLIGHT_QUERY,
-            tree_sitter_javascript::INJECTIONS_QUERY,
-            tree_sitter_javascript::LOCALS_QUERY,
-        )
-        .ok(),
-        LanguageId::TypeScript => HighlightConfiguration::new(
-            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            "typescript",
-            tree_sitter_typescript::HIGHLIGHTS_QUERY,
-            "",
-            tree_sitter_typescript::LOCALS_QUERY,
-        )
-        .ok(),
-        LanguageId::Tsx => HighlightConfiguration::new(
-            tree_sitter_typescript::LANGUAGE_TSX.into(),
-            "tsx",
-            tree_sitter_typescript::HIGHLIGHTS_QUERY,
-            "",
-            tree_sitter_typescript::LOCALS_QUERY,
-        )
-        .ok(),
+        LanguageId::JavaScript => {
+            let query = format!(
+                "{}\n{}",
+                tree_sitter_javascript::HIGHLIGHT_QUERY,
+                tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
+            );
+            HighlightConfiguration::new(
+                tree_sitter_javascript::LANGUAGE.into(),
+                "javascript",
+                &query,
+                tree_sitter_javascript::INJECTIONS_QUERY,
+                tree_sitter_javascript::LOCALS_QUERY,
+            )
+            .ok()
+        }
+        LanguageId::TypeScript => {
+            // tree-sitter-typescript's HIGHLIGHTS_QUERY is a delta on top of tree-sitter-javascript
+            let query = format!(
+                "{}\n{}",
+                tree_sitter_javascript::HIGHLIGHT_QUERY,
+                tree_sitter_typescript::HIGHLIGHTS_QUERY
+            );
+            HighlightConfiguration::new(
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                "typescript",
+                &query,
+                "",
+                tree_sitter_typescript::LOCALS_QUERY,
+            )
+            .ok()
+        }
+        LanguageId::Tsx => {
+            let query = format!(
+                "{}\n{}\n{}",
+                tree_sitter_javascript::HIGHLIGHT_QUERY,
+                tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+                tree_sitter_typescript::HIGHLIGHTS_QUERY
+            );
+            HighlightConfiguration::new(
+                tree_sitter_typescript::LANGUAGE_TSX.into(),
+                "tsx",
+                &query,
+                "",
+                tree_sitter_typescript::LOCALS_QUERY,
+            )
+            .ok()
+        }
         LanguageId::Json => HighlightConfiguration::new(
             tree_sitter_json::LANGUAGE.into(),
             "json",
@@ -302,11 +329,14 @@ mod tests {
         let mut engine = SyntaxEngine::new();
         let samples = [
             (LanguageId::C, "int main() { return 0; }"),
-            (LanguageId::Cpp, "class Foo { public: int x = 1; };"),
+            (
+                LanguageId::Cpp,
+                "#include <bits/stdc++.h>\nusing namespace std;\nvoid solve() { int n = 0; for (int i = 0; i < n; ++i) {} }",
+            ),
             (LanguageId::Python, "def hello(x):\n    return x + 1\n"),
             (LanguageId::JavaScript, "const x = (a) => a + 1;"),
-            (LanguageId::TypeScript, "interface User { name: string; }"),
-            (LanguageId::Tsx, "export const App = () => <div>hi</div>;"),
+            (LanguageId::TypeScript, "const greet = (name: string): number => 42;"),
+            (LanguageId::Tsx, "export const App = () => <div className=\"x\">hi</div>;"),
             (LanguageId::Json, r#"{"key": [1, true, "val"]}"#),
             (LanguageId::Html, "<div class=\"a\">hello</div>"),
             (LanguageId::Css, "body { color: #fff; margin: 0; }"),
@@ -314,6 +344,13 @@ mod tests {
         for (lang, code) in samples {
             let spans = engine.highlight_slice(lang, code.as_bytes());
             assert!(!spans.is_empty(), "expected highlights for {:?}", lang);
+            if lang == LanguageId::Cpp {
+                assert!(
+                    spans.len() >= 10,
+                    "expected full C+C++ highlights (got {} spans)",
+                    spans.len()
+                );
+            }
         }
     }
 }

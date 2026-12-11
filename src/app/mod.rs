@@ -72,10 +72,22 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cli_files: Vec<PathBuf>) -> Self {
+    pub fn new(cli_args: Vec<PathBuf>) -> Self {
         let config = Config::load();
         let theme = Theme::by_name(&config.theme);
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut cli_files = Vec::new();
+        let mut dir_arg_passed = false;
+
+        for arg in cli_args {
+            if arg.is_dir() {
+                cwd = std::fs::canonicalize(&arg).unwrap_or(arg);
+                dir_arg_passed = true;
+            } else {
+                cli_files.push(arg);
+            }
+        }
+
         let file_tree = FileTree::new(cwd.clone());
         let git_branch = current_branch(&cwd);
         let project_files = list_project_files(&cwd, 15_000);
@@ -91,8 +103,8 @@ impl App {
             splits: SplitNode::leaf(1, 1),
             next_pane_id: 2,
             active_pane: 1,
-            focus: Focus::Editor,
-            sidebar_open: false,
+            focus: if dir_arg_passed && !file_launch { Focus::Sidebar } else { Focus::Editor },
+            sidebar_open: dir_arg_passed,
             file_tree,
             terminal_open: false,
             terminal: None,

@@ -164,18 +164,11 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
     // Bracket match for primary cursor
     let bracket_pair = find_matching_bracket(ctx.buffer, primary_pos);
 
-    // Index diagnostics by line
-    let mut diag_by_line: HashMap<usize, DiagSeverity> = HashMap::new();
+    // Index diagnostics by line (keeping all diagnostics on each line for underlines + inline badges)
+    let mut diags_by_line: HashMap<usize, Vec<&Diagnostic>> = HashMap::new();
     if let Some(diags) = ctx.diagnostics {
         for d in diags {
-            diag_by_line
-                .entry(d.line)
-                .and_modify(|s| {
-                    if matches!(d.severity, DiagSeverity::Error) {
-                        *s = DiagSeverity::Error;
-                    }
-                })
-                .or_insert(d.severity);
+            diags_by_line.entry(d.line).or_default().push(d);
         }
     }
 
@@ -233,18 +226,16 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
                             .set_bg(ctx.theme.gutter_bg);
                     }
                 }
-                // Diagnostic dot
-                if let Some(sev) = diag_by_line.get(&logical_line) {
-                    let color = match sev {
-                        DiagSeverity::Error => ctx.theme.diag_error,
-                        DiagSeverity::Warning => ctx.theme.diag_warning,
-                        DiagSeverity::Info => ctx.theme.diag_info,
-                    };
-                    if body.x + 1 < text_area.x {
-                        out[(body.x + 1, y)]
-                            .set_symbol("●")
-                            .set_fg(color)
-                            .set_bg(ctx.theme.gutter_bg);
+                // Diagnostic dot (highest severity on this line)
+                if let Some(line_diags) = diags_by_line.get(&logical_line) {
+                    if let Some(top) = top_diagnostic(line_diags) {
+                        let color = diag_fg(top.severity, ctx.theme);
+                        if body.x + 1 < text_area.x {
+                            out[(body.x + 1, y)]
+                                .set_symbol("●")
+                                .set_fg(color)
+                                .set_bg(ctx.theme.gutter_bg);
+                        }
                     }
                 }
                 // Line number
@@ -344,6 +335,24 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
                             }
                         }
 
+                        // Diagnostic underline if this character lies inside a diagnostic range
+                        let line_byte_col = seg.byte_start + rel_b;
+                        let diag_underline = diags_by_line
+                            .get(&logical_line)
+                            .and_then(|ds| {
+                                ds.iter()
+                                    .filter(|d| {
+                                        let end_c = if d.end_line == logical_line {
+                                            d.end_col.max(d.col + 1)
+                                        } else {
+                                            line_text.len().max(d.col + 1)
+                                        };
+                                        line_byte_col >= d.col && line_byte_col < end_c
+                                    })
+                                    .min_by_key(|d| severity_rank(d.severity))
+                                    .map(|d| diag_fg(d.severity, ctx.theme))
+                            });
+
                         if ch == '\t' {
                             for k in 0..w {
                                 if dc + k < text_area.width as usize {
@@ -356,7 +365,13 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
                         } else {
                             let mut sym_buf = [0u8; 4];
                             let s = ch.encode_utf8(&mut sym_buf);
-                            out[(x, y)].set_symbol(s).set_fg(fg).set_bg(bg);
+                            let mut style = Style::default().fg(fg).bg(bg);
+                            if let Some(ucol) = diag_underline {
+                                style = style
+                                    .add_modifier(Modifier::UNDERLINED)
+                                    .underline_color(ucol);
+                            }
+                            out[(x, y)].set_symbol(s).set_style(style);
                         }
                     }
                 }
@@ -389,6 +404,49 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
                                     .set_symbol(" ")
                                     .set_bg(ctx.theme.secondary_cursor_bg)
                                     .set_fg(ctx.theme.cursor_fg);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Zed-style inline diagnostic badge to the right of the line
+            if is_last_seg {
+                if let Some(line_diags) = diags_by_line.get(&logical_line) {
+                    if let Some(top) = top_diagnostic(line_diags) {
+                        let first_line = top
+                            .message
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .trim();
+                        if !first_line.is_empty() {
+                            let end_dc = if ctx.soft_wrap {
+                                vcol
+                            } else {
+                                vcol.saturating_sub(ctx.pane.scroll_col)
+                            };
+                            let badge_start_col = end_dc + 4;
+                            let avail = (text_area.width as usize).saturating_sub(badge_start_col);
+                            if avail >= 8 {
+                                let max_msg = avail.saturating_sub(2);
+                                let msg_trimmed: String = if first_line.chars().count() > max_msg {
+                                    let mut t: String = first_line
+                                        .chars()
+                                        .take(max_msg.saturating_sub(1))
+                                        .collect();
+                                    t.push('…');
+                                    t
+                                } else {
+                                    first_line.to_string()
+                                };
+                                let badge = format!(" {} ", msg_trimmed);
+                                let badge_w = badge.chars().count().min(avail);
+                                let badge_style = Style::default()
+                                    .fg(diag_fg(top.severity, ctx.theme))
+                                    .bg(diag_bg(top.severity, ctx.theme));
+                                let bx = text_area.x + badge_start_col as u16;
+                                out.set_stringn(bx, y, &badge, badge_w, badge_style);
                             }
                         }
                     }
@@ -428,4 +486,32 @@ fn syntax_color_at(
         }
     }
     theme.fg
+}
+
+fn severity_rank(s: DiagSeverity) -> u8 {
+    match s {
+        DiagSeverity::Error => 0,
+        DiagSeverity::Warning => 1,
+        DiagSeverity::Info => 2,
+    }
+}
+
+fn top_diagnostic<'a>(diags: &[&'a Diagnostic]) -> Option<&'a Diagnostic> {
+    diags.iter().copied().min_by_key(|d| severity_rank(d.severity))
+}
+
+fn diag_fg(s: DiagSeverity, theme: &Theme) -> ratatui::style::Color {
+    match s {
+        DiagSeverity::Error => theme.diag_error,
+        DiagSeverity::Warning => theme.diag_warning,
+        DiagSeverity::Info => theme.diag_info,
+    }
+}
+
+fn diag_bg(s: DiagSeverity, theme: &Theme) -> ratatui::style::Color {
+    match s {
+        DiagSeverity::Error => theme.diag_error_bg,
+        DiagSeverity::Warning => theme.diag_warning_bg,
+        DiagSeverity::Info => theme.diag_info_bg,
+    }
 }

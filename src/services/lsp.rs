@@ -15,10 +15,11 @@ pub enum DiagSeverity {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct Diagnostic {
     pub line: usize,
     pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
     pub severity: DiagSeverity,
     pub message: String,
 }
@@ -387,18 +388,49 @@ fn handle_incoming_rpc(
                             for d in arr {
                                 let line = d["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
                                 let col = d["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
+                                let end_line = d["range"]["end"]["line"].as_u64().unwrap_or(line as u64) as usize;
+                                let end_col = d["range"]["end"]["character"].as_u64().unwrap_or((col + 1) as u64) as usize;
                                 let sev = match d["severity"].as_u64().unwrap_or(1) {
                                     1 => DiagSeverity::Error,
                                     2 => DiagSeverity::Warning,
                                     _ => DiagSeverity::Info,
                                 };
                                 let message = d["message"].as_str().unwrap_or("").to_string();
-                                items.push(Diagnostic {
-                                    line,
-                                    col,
-                                    severity: sev,
-                                    message,
-                                });
+                                if !items.iter().any(|x: &Diagnostic| x.line == line && x.col == col && x.message == message) {
+                                    items.push(Diagnostic {
+                                        line,
+                                        col,
+                                        end_line,
+                                        end_col,
+                                        severity: sev,
+                                        message,
+                                    });
+                                }
+                                // Surface same-file relatedInformation (e.g. clangd "Previous definition is here")
+                                if let Some(rel_arr) = d.get("relatedInformation").and_then(|v| v.as_array()) {
+                                    for rel in rel_arr {
+                                        let rel_uri = rel["location"]["uri"].as_str().unwrap_or("");
+                                        if uri_to_path(rel_uri).as_ref() == Some(&path) {
+                                            let rline = rel["location"]["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
+                                            let rcol = rel["location"]["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
+                                            let rend_line = rel["location"]["range"]["end"]["line"].as_u64().unwrap_or(rline as u64) as usize;
+                                            let rend_col = rel["location"]["range"]["end"]["character"].as_u64().unwrap_or((rcol + 1) as u64) as usize;
+                                            let rmsg = rel["message"].as_str().unwrap_or("").to_string();
+                                            if !rmsg.is_empty()
+                                                && !items.iter().any(|x: &Diagnostic| x.line == rline && x.message == rmsg)
+                                            {
+                                                items.push(Diagnostic {
+                                                    line: rline,
+                                                    col: rcol,
+                                                    end_line: rend_line,
+                                                    end_col: rend_col,
+                                                    severity: DiagSeverity::Info,
+                                                    message: rmsg,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         let _ = tx.send(LspEvent::Diagnostics { path, items });

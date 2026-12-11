@@ -177,4 +177,60 @@ mod integration_tests {
         assert!(fuzzy_score("main", "src/main.rs").is_some());
         assert_eq!(wrap_line("abcdefghij", 4, 4).len(), 3);
     }
+
+    #[test]
+    fn dir_arg_and_inline_diagnostics_render() {
+        let dir = std::env::temp_dir().join("loom_test_dir_cli");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("sol.cpp");
+        std::fs::write(&file, "vector<int> a(n);\nvector<int> a(n);\n").unwrap();
+
+        let mut app = App::new(vec![dir.clone()]);
+        assert_eq!(app.cwd, std::fs::canonicalize(&dir).unwrap());
+        assert!(app.sidebar_open);
+        assert_eq!(app.focus, crate::app::Focus::Sidebar);
+
+        let _ = app.open_file_path(file.clone());
+        let canon = std::fs::canonicalize(&file).unwrap();
+        app.diagnostics.insert(
+            canon,
+            vec![
+                crate::services::lsp::Diagnostic {
+                    line: 0,
+                    col: 12,
+                    end_line: 0,
+                    end_col: 13,
+                    severity: crate::services::lsp::DiagSeverity::Info,
+                    message: "Previous definition is here".into(),
+                },
+                crate::services::lsp::Diagnostic {
+                    line: 1,
+                    col: 12,
+                    end_line: 1,
+                    end_col: 13,
+                    severity: crate::services::lsp::DiagSeverity::Error,
+                    message: "Redefinition of 'a'".into(),
+                },
+            ],
+        );
+
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                ui::render_app(frame, &mut app);
+            })
+            .unwrap();
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Previous definition is here"));
+        assert!(rendered.contains("Redefinition of 'a'"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
