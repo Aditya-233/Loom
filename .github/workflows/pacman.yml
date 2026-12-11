@@ -4,10 +4,6 @@ on:
   push:
     branches:
       - main
-    paths:
-      - 'PKGBUILD'
-      - '.SRCINFO'
-      - '.github/workflows/pacman.yml'
   workflow_dispatch:
     inputs:
       force_build:
@@ -51,8 +47,11 @@ jobs:
           echo "Target package: ${TARGET_PKG}"
           echo "Package exists in release: ${EXISTS}"
 
+      # Runs on every push to main. Only (re)builds when this pkgver/pkgrel is
+      # not yet in the repo release (or when forced via workflow_dispatch),
+      # so unrelated pushes don't republish the same version package.
       - name: Build Arch Linux Package & Update Repo DB
-        if: ${{ inputs.force_build == true || steps.check_release.outputs.exists != 'true' || github.event_name == 'push' }}
+        if: ${{ inputs.force_build == true || steps.check_release.outputs.exists != 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
