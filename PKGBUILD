@@ -1,6 +1,6 @@
 # Maintainer: Aditya <adityapadhi233@gmail.com>
 pkgname=loom
-pkgver=0.1.4
+pkgver=0.1.5
 pkgrel=1
 pkgdesc="Loom - a lightweight, fast, native Unix terminal code editor inspired by Fresh"
 arch=('x86_64')
@@ -13,7 +13,7 @@ makedepends=('cargo')
 # !debug: no -debug split package (the Cargo release profile already strips).
 options=('!lto' '!debug')
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Aditya-233/Loom/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('a53ba37f4a19f6e3275cdffea646a47743871db296472a5d6a54edb6b8c2186f')
+sha256sums=('SKIP')
 
 build() {
 	cd "Loom-${pkgver}"

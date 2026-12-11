@@ -1,6 +1,6 @@
 [package]
 name = "loom"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "Loom — a lightweight, fast, native Unix terminal code editor inspired by Fresh"
 
