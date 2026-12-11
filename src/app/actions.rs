@@ -499,9 +499,21 @@ impl App {
     }
 
     pub fn trigger_lsp_format(&mut self) {
-        let path_opt = self.active_buffer_mut().path.clone();
+        let (path_opt, full_text) = {
+            let b = self.active_buffer_mut();
+            let text = if b.byte_len() < 1024 * 1024 {
+                Some(b.full_text())
+            } else {
+                None
+            };
+            (b.path.clone(), text)
+        };
         if let Some(path) = path_opt {
             if let Some(lang) = LanguageId::from_path(&path) {
+                if let Some(text) = full_text {
+                    self.lsp.did_open(lang.lsp_id(), &path, &text);
+                    self.lsp.did_change(lang.lsp_id(), &path, &text);
+                }
                 self.lsp.request_formatting(
                     lang.lsp_id(),
                     &path,

@@ -12,6 +12,7 @@ mod wrap;
 use app::App;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -52,6 +53,10 @@ fn main() -> io::Result<()> {
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
+    let _ = execute!(
+        stdout,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -63,6 +68,7 @@ fn main() -> io::Result<()> {
     // Clean teardown
     app.persist_on_clean_exit();
     let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
     let _ = execute!(
         terminal.backend_mut(),
         DisableBracketedPaste,

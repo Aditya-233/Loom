@@ -1,8 +1,12 @@
 use super::{App, Focus};
+use crate::services::lsp::expand_snippet;
 use crate::ui::palette::{OverlayMode, PaletteItem, PaletteState};
 use crate::ui::splits::SplitDir;
 use crate::wrap::visual_col_to_byte_col;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use std::time::{Duration, Instant};
 
 impl App {
     pub fn handle_event(&mut self, event: Event) {
@@ -10,6 +14,7 @@ impl App {
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => {
+                self.hover_text = None;
                 if let Some(ref mut pal) = self.palette {
                     if pal.focus_replace {
                         pal.replace_query.push_str(&text);
@@ -24,6 +29,10 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn schedule_auto_completion(&mut self) {
+        self.pending_completion_at = Some(Instant::now() + Duration::from_millis(120));
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -43,13 +52,13 @@ impl App {
             return;
         }
 
-        // Dismiss hover popup on Esc
+        // Auto-close hover popup on any keypress (Esc consumes the key, other keys pass through)
         if self.hover_text.is_some() {
+            self.hover_text = None;
+            self.hover_anchor_screen = None;
             if key.code == KeyCode::Esc {
-                self.hover_text = None;
                 return;
             }
-            self.hover_text = None;
         }
 
         // 1. Active completion popup
@@ -57,6 +66,7 @@ impl App {
             match key.code {
                 KeyCode::Esc => {
                     self.completion_popup = None;
+                    self.pending_completion_at = None;
                     return;
                 }
                 KeyCode::Up => {
@@ -72,19 +82,44 @@ impl App {
                     return;
                 }
                 KeyCode::Enter | KeyCode::Tab => {
+                    self.pending_completion_at = None;
                     if let Some(comp) = self.completion_popup.take() {
                         if let Some(item) = comp.items.get(comp.selected) {
+                            let (expanded, cursor_rel) = if item.is_snippet {
+                                expand_snippet(&item.insert_text)
+                            } else {
+                                (item.insert_text.clone(), item.insert_text.len())
+                            };
                             let b = self.active_buffer_mut();
                             let pos = b.cursors.primary().pos;
                             if let Some((ws, we)) = b.word_bounds_at(pos) {
-                                b.apply_edits(vec![(ws, we, item.insert_text.clone())]);
-                                b.cursors.primary_mut().pos = ws + item.insert_text.len();
+                                b.apply_edits(vec![(ws, we, expanded)]);
+                                b.cursors.collapse_to_primary();
+                                b.cursors.primary_mut().pos = ws + cursor_rel;
                             } else {
-                                b.insert_text_at_cursors(&item.insert_text);
+                                b.insert_text_at_cursors(&expanded);
+                                let new_pos = pos + cursor_rel;
+                                b.cursors.collapse_to_primary();
+                                b.cursors.primary_mut().pos = new_pos.min(b.byte_len());
                             }
                             self.notify_active_buffer_changed();
                         }
                     }
+                    return;
+                }
+                // Keep typing/backspacing smoothly and re-query completions
+                KeyCode::Char(c) if !ctrl && !alt && (c.is_alphanumeric() || c == '_') => {
+                    let mut s = [0u8; 4];
+                    let str_val = c.encode_utf8(&mut s);
+                    self.active_buffer_mut().insert_text_at_cursors(str_val);
+                    self.notify_active_buffer_changed();
+                    self.schedule_auto_completion();
+                    return;
+                }
+                KeyCode::Backspace if !ctrl && !alt => {
+                    self.active_buffer_mut().backspace_at_cursors();
+                    self.notify_active_buffer_changed();
+                    self.schedule_auto_completion();
                     return;
                 }
                 _ => {
@@ -148,13 +183,14 @@ impl App {
                     Focus::Editor
                 };
             }
-            KeyCode::Char('p') | KeyCode::Char('P') if ctrl && shift => {
-                self.open_quick_open(">");
-            }
+            // Command Palette: Ctrl+Shift+P (including terminals that fold Shift into 'P') or F1
+            KeyCode::Char('P') if ctrl => self.open_quick_open(">"),
+            KeyCode::Char('p') if ctrl && shift => self.open_quick_open(">"),
+            KeyCode::F(1) => self.open_quick_open(">"),
             KeyCode::Char('p') if ctrl => self.open_quick_open(""),
-            KeyCode::Char('f') | KeyCode::Char('F') if ctrl && shift => {
-                self.palette = Some(PaletteState::live_grep());
-            }
+            // Live Grep: Ctrl+Shift+F (including uppercase 'F' + ctrl)
+            KeyCode::Char('F') if ctrl => self.palette = Some(PaletteState::live_grep()),
+            KeyCode::Char('f') if ctrl && shift => self.palette = Some(PaletteState::live_grep()),
             KeyCode::Char('f') if ctrl => {
                 self.palette = Some(PaletteState::find(false));
             }
@@ -189,16 +225,26 @@ impl App {
             }
             KeyCode::Char('\\') if ctrl && shift => self.split_active_pane(SplitDir::Vertical),
             KeyCode::Char('\\') if ctrl => self.split_active_pane(SplitDir::Horizontal),
-            KeyCode::Char('k') if ctrl => self.trigger_lsp_hover(),
+            KeyCode::Char('k') if ctrl => {
+                self.hover_anchor_screen = None;
+                self.trigger_lsp_hover();
+            }
             KeyCode::Char(' ') if ctrl => self.trigger_lsp_completion(),
             KeyCode::F(12) => self.trigger_lsp_definition(),
-            KeyCode::Char('f') | KeyCode::Char('F') if alt && shift => self.trigger_lsp_format(),
+            // Format Document: Alt+Shift+F (including 'F'+alt) or Ctrl+Shift+I
+            KeyCode::Char('F') if alt => self.trigger_lsp_format(),
+            KeyCode::Char('f') if alt && shift => self.trigger_lsp_format(),
+            KeyCode::Char('I') if ctrl => self.trigger_lsp_format(),
+            KeyCode::Char('i') if ctrl && shift => self.trigger_lsp_format(),
             KeyCode::Char('z') if alt => self.execute_command_id("toggle_wrap"),
             KeyCode::Char('t') if alt => self.execute_command_id("next_theme"),
             KeyCode::F(3) => self.jump_search_match(!shift),
             KeyCode::Esc => {
                 self.active_buffer_mut().cursors.collapse_to_primary();
-                self.active_buffer_mut().cursors.primary_mut().clear_selection();
+                self.active_buffer_mut()
+                    .cursors
+                    .primary_mut()
+                    .clear_selection();
                 self.search_matches.clear();
                 self.active_match_idx = None;
             }
@@ -211,8 +257,18 @@ impl App {
             KeyCode::Home => self.move_cursors_home_end(false, shift),
             KeyCode::End => self.move_cursors_home_end(true, shift),
             KeyCode::Enter => self.insert_newline(),
+            // Ctrl+Backspace / Alt+Backspace deletes 1 word backward
+            KeyCode::Backspace if ctrl || alt => {
+                self.active_buffer_mut().delete_word_backward_at_cursors();
+                self.notify_active_buffer_changed();
+            }
             KeyCode::Backspace => {
                 self.active_buffer_mut().backspace_at_cursors();
+                self.notify_active_buffer_changed();
+            }
+            // Ctrl+Delete / Alt+Delete deletes 1 word forward
+            KeyCode::Delete if ctrl || alt => {
+                self.active_buffer_mut().delete_word_forward_at_cursors();
                 self.notify_active_buffer_changed();
             }
             KeyCode::Delete => {
@@ -233,6 +289,11 @@ impl App {
                 let str_val = c.encode_utf8(&mut s);
                 self.active_buffer_mut().insert_text_at_cursors(str_val);
                 self.notify_active_buffer_changed();
+                if c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '>' | '/') {
+                    self.schedule_auto_completion();
+                } else {
+                    self.pending_completion_at = None;
+                }
             }
             _ => {}
         }
@@ -267,7 +328,9 @@ impl App {
                     p.focus_replace = !p.focus_replace;
                 }
             }
-            KeyCode::Char('r') if alt && matches!(mode, OverlayMode::Find | OverlayMode::Replace) => {
+            KeyCode::Char('r')
+                if alt && matches!(mode, OverlayMode::Find | OverlayMode::Replace) =>
+            {
                 if let Some(ref mut p) = self.palette {
                     p.use_regex = !p.use_regex;
                 }
@@ -349,8 +412,36 @@ impl App {
         let layout = self.last_layout.clone();
 
         match mouse.kind {
+            MouseEventKind::Moved => {
+                // Auto-close hover popup if mouse moves away from its anchor
+                if let Some((hx, hy)) = self.hover_anchor_screen {
+                    if self.hover_text.is_some()
+                        && (mx.abs_diff(hx) > 2 || my.abs_diff(hy) > 1)
+                    {
+                        self.hover_text = None;
+                        self.hover_anchor_screen = None;
+                    }
+                }
+                // Track dwell over editor text for mouse-triggered LSP hover
+                let over_editor = layout
+                    .panes
+                    .iter()
+                    .any(|p| rect_contains(p.text_area, mx, my));
+                if over_editor {
+                    if self.hover_mouse_pos != Some((mx, my)) {
+                        self.hover_mouse_pos = Some((mx, my));
+                        self.hover_mouse_since = Some(Instant::now());
+                    }
+                } else {
+                    self.hover_mouse_pos = None;
+                    self.hover_mouse_since = None;
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
-                // 1. Check sidebar click
+                self.hover_text = None;
+                self.hover_anchor_screen = None;
+                self.completion_popup = None;
+
                 if let Some(sa) = layout.sidebar_area {
                     if rect_contains(sa, mx, my) {
                         self.focus = Focus::Sidebar;
@@ -364,14 +455,12 @@ impl App {
                         return;
                     }
                 }
-                // 2. Check terminal click
                 if let Some(ta) = layout.terminal_area {
                     if rect_contains(ta, mx, my) {
                         self.focus = Focus::Terminal;
                         return;
                     }
                 }
-                // 3. Check split panes (tabs + text area)
                 for pinfo in &layout.panes {
                     if !rect_contains(pinfo.area, mx, my) {
                         continue;
@@ -383,7 +472,8 @@ impl App {
                             if mx >= hit.x_start && mx < hit.x_end {
                                 if mx >= hit.close_x {
                                     self.close_buffer(hit.buffer_id);
-                                } else if let Some(pane) = self.splits.find_pane_mut(pinfo.pane_id) {
+                                } else if let Some(pane) = self.splits.find_pane_mut(pinfo.pane_id)
+                                {
                                     pane.buffer_id = hit.buffer_id;
                                 }
                                 return;
@@ -409,11 +499,15 @@ impl App {
                 self.dragging_selection = false;
             }
             MouseEventKind::ScrollUp => {
+                self.hover_text = None;
+                self.hover_anchor_screen = None;
                 if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
                     pane.scroll_line = pane.scroll_line.saturating_sub(3);
                 }
             }
             MouseEventKind::ScrollDown => {
+                self.hover_text = None;
+                self.hover_anchor_screen = None;
                 let max_line = self.active_buffer_mut().line_count().saturating_sub(1);
                 if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
                     pane.scroll_line = (pane.scroll_line + 3).min(max_line);

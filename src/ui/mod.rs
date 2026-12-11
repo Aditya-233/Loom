@@ -170,14 +170,8 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
         );
     }
     if let Some(ref hover) = app.hover_text {
-        render_hover_popup(
-            hover,
-            screen,
-            active_cursor_screen.0,
-            active_cursor_screen.1,
-            buf,
-            &app.theme,
-        );
+        let (hx, hy) = app.hover_anchor_screen.unwrap_or(active_cursor_screen);
+        render_hover_popup(hover, screen, hx, hy, buf, &app.theme);
     }
     if let Some(ref palette) = app.palette {
         palette.render(screen, buf, &app.theme, &app.cwd, app.search_matches.len());

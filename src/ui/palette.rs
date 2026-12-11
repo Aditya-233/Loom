@@ -238,7 +238,18 @@ impl PaletteState {
 
         Clear.render(area, buf);
         let title = match self.mode {
-            OverlayMode::QuickOpen => " Quick Open (files | >cmd | #buf | :line) ",
+            OverlayMode::QuickOpen => {
+                let q = self.query.trim_start();
+                if q.starts_with('>') {
+                    " Command Palette "
+                } else if q.starts_with('#') {
+                    " Open Buffers "
+                } else if q.starts_with(':') {
+                    " Go to Line "
+                } else {
+                    " Quick Open — Files (type >cmd, #buf, :line) "
+                }
+            }
             OverlayMode::LiveGrep => " Live Grep (project search) ",
             _ => "",
         };
@@ -253,7 +264,7 @@ impl PaletteState {
         if inner.height < 2 {
             return;
         }
-        let prompt_line = format!("> {}", self.query);
+        let prompt_line = format!(" {}▏", self.query);
         buf.set_stringn(
             inner.x,
             inner.y,

@@ -220,20 +220,54 @@ impl SyntaxEngine {
 
 fn build_config(lang: LanguageId) -> Option<HighlightConfiguration> {
     match lang {
-        LanguageId::C => HighlightConfiguration::new(
-            tree_sitter_c::LANGUAGE.into(),
-            "c",
-            tree_sitter_c::HIGHLIGHT_QUERY,
-            "",
-            "",
-        )
-        .ok(),
+        LanguageId::C => {
+            const C_EXTRA_QUERY: &str = r##"
+                (primitive_type) @type.builtin
+                (sized_type_specifier) @type.builtin
+                (type_identifier) @type
+                (system_lib_string) @string
+                (char_literal) @string
+                (number_literal) @number
+                (true) @constant.builtin
+                (false) @constant.builtin
+                (null) @constant.builtin
+                (call_expression function: (identifier) @function)
+                (call_expression function: (field_expression field: (field_identifier) @function.method))
+                ["#include" "#define" "#ifdef" "#ifndef" "#endif" "#if" "#else" "#elif"] @keyword
+                ["(" ")" "[" "]" "{" "}"] @punctuation.bracket
+                ["," ";" "." "->"] @punctuation.delimiter
+                ["+" "-" "*" "/" "%" "=" "+=" "-=" "*=" "/=" "|=" "&=" "^=" "==" "!=" "<" ">" "<=" ">=" "&&" "||" "!" "&" "|" "^" "~" "<<" ">>" "++" "--" "?" ":"] @operator
+            "##;
+            let query = format!("{}\n{}", tree_sitter_c::HIGHLIGHT_QUERY, C_EXTRA_QUERY);
+            HighlightConfiguration::new(tree_sitter_c::LANGUAGE.into(), "c", &query, "", "").ok()
+        }
         LanguageId::Cpp => {
-            // tree-sitter-cpp's HIGHLIGHT_QUERY is a delta on top of tree-sitter-c
+            // tree-sitter-cpp's HIGHLIGHT_QUERY is a delta on top of tree-sitter-c;
+            // add extra captures for brackets, operators, namespaces, and directives to match VS Code / Zed.
+            const CPP_EXTRA_QUERY: &str = r##"
+                (primitive_type) @type.builtin
+                (sized_type_specifier) @type.builtin
+                (type_identifier) @type
+                (namespace_identifier) @type
+                (system_lib_string) @string
+                (char_literal) @string
+                (number_literal) @number
+                (true) @constant.builtin
+                (false) @constant.builtin
+                (null) @constant.builtin
+                (call_expression function: (identifier) @function)
+                (call_expression function: (field_expression field: (field_identifier) @function.method))
+                (call_expression function: (qualified_identifier name: (identifier) @function))
+                ["#include" "#define" "#ifdef" "#ifndef" "#endif" "#if" "#else" "#elif"] @keyword
+                ["(" ")" "[" "]" "{" "}"] @punctuation.bracket
+                ["," ";" "::" "." "->"] @punctuation.delimiter
+                ["+" "-" "*" "/" "%" "=" "+=" "-=" "*=" "/=" "|=" "&=" "^=" "==" "!=" "<" ">" "<=" ">=" "&&" "||" "!" "&" "|" "^" "~" "<<" ">>" "++" "--" "?" ":"] @operator
+            "##;
             let query = format!(
-                "{}\n{}",
+                "{}\n{}\n{}",
                 tree_sitter_c::HIGHLIGHT_QUERY,
-                tree_sitter_cpp::HIGHLIGHT_QUERY
+                tree_sitter_cpp::HIGHLIGHT_QUERY,
+                CPP_EXTRA_QUERY
             );
             HighlightConfiguration::new(tree_sitter_cpp::LANGUAGE.into(), "cpp", &query, "", "")
                 .ok()

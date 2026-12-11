@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +29,80 @@ pub struct Diagnostic {
 pub struct CompletionItem {
     pub label: String,
     pub insert_text: String,
+    pub is_snippet: bool,
     pub detail: Option<String>,
+}
+
+/// Expand an LSP snippet string (e.g. `vector<${1:Tp}>` or `func($1)`) into
+/// `(expanded_text, cursor_byte_offset_within_expanded)`.
+/// For a single placeholder (like `vector<${1:typename Tp}>`), the placeholder text is
+/// cleared so the cursor lands cleanly at `vector<|>`.
+pub fn expand_snippet(raw: &str) -> (String, usize) {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut first_tabstop: Option<usize> = None;
+    let mut final_tabstop: Option<usize> = None;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if matches!(next, b'$' | b'}' | b'\\') {
+                out.push(next as char);
+                i += 2;
+                continue;
+            }
+        }
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let num: usize = raw[i + 1..j].parse().unwrap_or(0);
+                if num == 0 {
+                    final_tabstop = Some(out.len());
+                } else if first_tabstop.is_none() {
+                    first_tabstop = Some(out.len());
+                }
+                i = j;
+                continue;
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                // Find matching '}' handling nested braces
+                let mut j = i + 2;
+                let mut depth = 1usize;
+                while j < bytes.len() && depth > 0 {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b'{' {
+                        depth += 1;
+                    } else if bytes[j] == b'}' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                let inner = &raw[i + 2..j.saturating_sub(1)];
+                let num_str: String = inner.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let num: usize = num_str.parse().unwrap_or(0);
+                if num == 0 {
+                    final_tabstop = Some(out.len());
+                } else if first_tabstop.is_none() {
+                    first_tabstop = Some(out.len());
+                }
+                // Intentionally leave placeholder empty so `vector<${1:Tp}>` -> `vector<|>`
+                i = j;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let cursor_offset = first_tabstop.or(final_tabstop).unwrap_or(out.len());
+    (out, cursor_offset)
 }
 
 #[derive(Debug, Clone)]
@@ -74,7 +148,7 @@ enum PendingKind {
 
 struct LspServer {
     _child: Child,
-    stdin: ChildStdin,
+    stdin: Arc<Mutex<ChildStdin>>,
     next_id: i64,
     pending_tx: Sender<(i64, PendingKind)>,
     opened_docs: HashMap<PathBuf, i64>,
@@ -95,11 +169,11 @@ impl LspServer {
             .spawn()
             .map_err(|e| format!("Failed to spawn {}: {}", cfg.command, e))?;
 
-        let stdin = child.stdin.take().ok_or("Missing LSP stdin")?;
+        let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("Missing LSP stdin")?));
         let stdout = child.stdout.take().ok_or("Missing LSP stdout")?;
         let (pending_tx, pending_rx) = mpsc::channel::<(i64, PendingKind)>();
+        let stdin_for_reader = Arc::clone(&stdin);
 
-        // Background stdout JSON-RPC reader thread
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut pending: HashMap<i64, PendingKind> = HashMap::new();
@@ -113,7 +187,7 @@ impl LspServer {
                 while let Ok((id, kind)) = pending_rx.try_recv() {
                     pending.insert(id, kind);
                 }
-                handle_incoming_rpc(msg, &mut pending, &event_tx);
+                handle_incoming_rpc(msg, &mut pending, &event_tx, &stdin_for_reader);
             }
         });
 
@@ -125,7 +199,12 @@ impl LspServer {
             opened_docs: HashMap::new(),
         };
 
-        let root_uri = path_to_uri(root);
+        let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let root_uri = path_to_uri(&canonical_root);
+        let root_name = canonical_root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "workspace".into());
         let init_id = server.alloc_id();
         let _ = server.send_raw(&json!({
             "jsonrpc": "2.0",
@@ -133,15 +212,31 @@ impl LspServer {
             "method": "initialize",
             "params": {
                 "processId": std::process::id(),
+                "rootPath": canonical_root.to_string_lossy(),
                 "rootUri": root_uri,
+                "workspaceFolders": [{
+                    "uri": root_uri,
+                    "name": root_name
+                }],
                 "capabilities": {
+                    "workspace": {
+                        "configuration": true,
+                        "workspaceFolders": true
+                    },
                     "textDocument": {
                         "synchronization": { "didSave": true },
-                        "completion": { "completionItem": { "snippetSupport": false } },
+                        "completion": {
+                            "completionItem": {
+                                "snippetSupport": true,
+                                "insertReplaceSupport": false
+                            }
+                        },
                         "hover": { "contentFormat": ["plaintext", "markdown"] },
                         "definition": {},
                         "formatting": {},
-                        "publishDiagnostics": {}
+                        "publishDiagnostics": {
+                            "relatedInformation": true
+                        }
                     }
                 }
             }
@@ -162,12 +257,19 @@ impl LspServer {
     }
 
     fn send_raw(&mut self, value: &Value) -> std::io::Result<()> {
-        let body = value.to_string();
-        let header = format!("Content-Length: {}\r\n\r\n", body.len());
-        self.stdin.write_all(header.as_bytes())?;
-        self.stdin.write_all(body.as_bytes())?;
-        self.stdin.flush()
+        write_rpc_message(&self.stdin, value)
     }
+}
+
+fn write_rpc_message(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> std::io::Result<()> {
+    let body = value.to_string();
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    if let Ok(mut guard) = stdin.lock() {
+        guard.write_all(header.as_bytes())?;
+        guard.write_all(body.as_bytes())?;
+        guard.flush()?;
+    }
+    Ok(())
 }
 
 /// Manages at most one lightweight stdio LSP server per language ID.
@@ -324,7 +426,13 @@ impl LspManager {
         }));
     }
 
-    pub fn request_formatting(&mut self, lang: &str, path: &Path, tab_size: usize, insert_spaces: bool) {
+    pub fn request_formatting(
+        &mut self,
+        lang: &str,
+        path: &Path,
+        tab_size: usize,
+        insert_spaces: bool,
+    ) {
         let Some(srv) = self.ensure_server(lang) else {
             return;
         };
@@ -377,8 +485,31 @@ fn handle_incoming_rpc(
     msg: Value,
     pending: &mut HashMap<i64, PendingKind>,
     tx: &Sender<LspEvent>,
+    stdin: &Arc<Mutex<ChildStdin>>,
 ) {
     if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
+        // Server-initiated request (has both `method` and `id`) — must reply so LSPs don't stall
+        if let Some(req_id) = msg.get("id") {
+            let result = match method {
+                "workspace/configuration" => {
+                    let count = msg["params"]["items"]
+                        .as_array()
+                        .map_or(0, |a| a.len());
+                    Value::Array(vec![Value::Null; count])
+                }
+                _ => Value::Null,
+            };
+            let _ = write_rpc_message(
+                stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": result
+                }),
+            );
+            return;
+        }
+
         if method == "textDocument/publishDiagnostics" {
             if let Some(params) = msg.get("params") {
                 if let Some(uri) = params.get("uri").and_then(|v| v.as_str()) {
@@ -396,7 +527,10 @@ fn handle_incoming_rpc(
                                     _ => DiagSeverity::Info,
                                 };
                                 let message = d["message"].as_str().unwrap_or("").to_string();
-                                if !items.iter().any(|x: &Diagnostic| x.line == line && x.col == col && x.message == message) {
+                                if !items
+                                    .iter()
+                                    .any(|x: &Diagnostic| x.line == line && x.col == col && x.message == message)
+                                {
                                     items.push(Diagnostic {
                                         line,
                                         col,
@@ -406,18 +540,33 @@ fn handle_incoming_rpc(
                                         message,
                                     });
                                 }
-                                // Surface same-file relatedInformation (e.g. clangd "Previous definition is here")
-                                if let Some(rel_arr) = d.get("relatedInformation").and_then(|v| v.as_array()) {
+                                if let Some(rel_arr) =
+                                    d.get("relatedInformation").and_then(|v| v.as_array())
+                                {
                                     for rel in rel_arr {
                                         let rel_uri = rel["location"]["uri"].as_str().unwrap_or("");
                                         if uri_to_path(rel_uri).as_ref() == Some(&path) {
-                                            let rline = rel["location"]["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
-                                            let rcol = rel["location"]["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
-                                            let rend_line = rel["location"]["range"]["end"]["line"].as_u64().unwrap_or(rline as u64) as usize;
-                                            let rend_col = rel["location"]["range"]["end"]["character"].as_u64().unwrap_or((rcol + 1) as u64) as usize;
+                                            let rline = rel["location"]["range"]["start"]["line"]
+                                                .as_u64()
+                                                .unwrap_or(0)
+                                                as usize;
+                                            let rcol = rel["location"]["range"]["start"]["character"]
+                                                .as_u64()
+                                                .unwrap_or(0)
+                                                as usize;
+                                            let rend_line = rel["location"]["range"]["end"]["line"]
+                                                .as_u64()
+                                                .unwrap_or(rline as u64)
+                                                as usize;
+                                            let rend_col = rel["location"]["range"]["end"]["character"]
+                                                .as_u64()
+                                                .unwrap_or((rcol + 1) as u64)
+                                                as usize;
                                             let rmsg = rel["message"].as_str().unwrap_or("").to_string();
                                             if !rmsg.is_empty()
-                                                && !items.iter().any(|x: &Diagnostic| x.line == rline && x.message == rmsg)
+                                                && !items.iter().any(|x: &Diagnostic| {
+                                                    x.line == rline && x.message == rmsg
+                                                })
                                             {
                                                 items.push(Diagnostic {
                                                     line: rline,
@@ -528,19 +677,26 @@ fn extract_completions(val: &Value) -> Vec<CompletionItem> {
     arr.iter()
         .take(50)
         .filter_map(|item| {
-            let label = item.get("label")?.as_str()?.to_string();
-            let insert_text = item
-                .get("insertText")
+            let label = item.get("label")?.as_str()?.trim_start_matches('•').trim().to_string();
+            let raw_insert = item
+                .get("textEdit")
+                .and_then(|te| te.get("newText"))
                 .and_then(|v| v.as_str())
+                .or_else(|| item.get("insertText").and_then(|v| v.as_str()))
                 .unwrap_or(&label)
                 .to_string();
+            let is_snippet = item
+                .get("insertTextFormat")
+                .and_then(|v| v.as_u64())
+                == Some(2);
             let detail = item
                 .get("detail")
                 .and_then(|v| v.as_str())
                 .map(String::from);
             Some(CompletionItem {
                 label,
-                insert_text,
+                insert_text: raw_insert,
+                is_snippet,
                 detail,
             })
         })
@@ -573,4 +729,20 @@ pub fn path_to_uri(path: &Path) -> String {
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let stripped = uri.strip_prefix("file://")?;
     Some(PathBuf::from(stripped.replace("%20", " ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippet_expands_vector_template_cursor() {
+        let (text, off) = expand_snippet("vector<${1:typename Tp}>");
+        assert_eq!(text, "vector<>");
+        assert_eq!(off, 7);
+
+        let (text2, off2) = expand_snippet("push_back($1)$0");
+        assert_eq!(text2, "push_back()");
+        assert_eq!(off2, 10);
+    }
 }

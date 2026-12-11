@@ -52,7 +52,11 @@ pub struct App {
     pub terminal: Option<EmbeddedTerminal>,
     pub palette: Option<PaletteState>,
     pub completion_popup: Option<CompletionPopup>,
+    pub pending_completion_at: Option<Instant>,
     pub hover_text: Option<String>,
+    pub hover_anchor_screen: Option<(u16, u16)>,
+    pub hover_mouse_pos: Option<(u16, u16)>,
+    pub hover_mouse_since: Option<Instant>,
     pub syntax: SyntaxEngine,
     pub syntax_cache: HashMap<usize, SyntaxCacheEntry>,
     pub lsp: LspManager,
@@ -110,7 +114,11 @@ impl App {
             terminal: None,
             palette: None,
             completion_popup: None,
+            pending_completion_at: None,
             hover_text: None,
+            hover_anchor_screen: None,
+            hover_mouse_pos: None,
+            hover_mouse_since: None,
             syntax: SyntaxEngine::new(),
             syntax_cache: HashMap::new(),
             lsp,
@@ -314,10 +322,46 @@ impl App {
                         }
                         b.apply_edits(byte_edits);
                         self.status_message = Some("Formatted via LSP".into());
+                        self.notify_active_buffer_changed();
                     }
                 }
                 LspEvent::Status(msg) => {
                     self.status_message = Some(msg);
+                }
+            }
+        }
+
+        // 1b. Debounced auto-completion while typing
+        if let Some(due) = self.pending_completion_at {
+            if Instant::now() >= due {
+                self.pending_completion_at = None;
+                if self.focus == Focus::Editor && self.palette.is_none() {
+                    let should_trigger = {
+                        let b = self.active_buffer_mut();
+                        let pos = b.cursors.primary().pos;
+                        if pos == 0 {
+                            false
+                        } else {
+                            let start = pos.saturating_sub(2);
+                            let tail = b.slice_string(start, pos);
+                            let last = tail.chars().last().unwrap_or(' ');
+                            matches!(last, '.' | ':' | '>' | '/')
+                                || (tail.len() >= 2 && tail.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                        }
+                    };
+                    if should_trigger {
+                        self.trigger_lsp_completion();
+                    }
+                }
+            }
+        }
+
+        // 1c. Debounced mouse-hover LSP docs (350ms dwell)
+        if let (Some((mx, my)), Some(since)) = (self.hover_mouse_pos, self.hover_mouse_since) {
+            if since.elapsed() >= Duration::from_millis(350) {
+                self.hover_mouse_since = None;
+                if self.palette.is_none() && self.completion_popup.is_none() {
+                    self.request_hover_at_screen(mx, my);
                 }
             }
         }
@@ -375,5 +419,40 @@ impl App {
                 sidebar_open: self.sidebar_open,
             },
         );
+    }
+
+    pub fn request_hover_at_screen(&mut self, mx: u16, my: u16) {
+        let layout = self.last_layout.clone();
+        for pinfo in &layout.panes {
+            let r = pinfo.text_area;
+            if mx >= r.x && mx < r.x + r.width && my >= r.y && my < r.y + r.height {
+                let Some((buf_id, scroll_line, scroll_col)) = self
+                    .splits
+                    .find_pane(pinfo.pane_id)
+                    .map(|p| (p.buffer_id, p.scroll_line, p.scroll_col))
+                else {
+                    return;
+                };
+                let Some(idx) = self.buffers.iter().position(|b| b.id == buf_id) else {
+                    return;
+                };
+                let target_line = scroll_line + (my - r.y) as usize;
+                let rel_col = (mx - r.x) as usize + scroll_col;
+                let tab_size = self.config.tab_size;
+                let path_opt = self.buffers[idx].path.clone();
+                if let Some(path) = path_opt {
+                    if let Some(lang) = LanguageId::from_path(&path) {
+                        if let Some((_, _, line_str)) = self.buffers[idx].line_at_index(target_line) {
+                            let bcol = crate::wrap::visual_col_to_byte_col(&line_str, rel_col, tab_size);
+                            if bcol < line_str.len() {
+                                self.hover_anchor_screen = Some((mx, my));
+                                self.lsp.request_hover(lang.lsp_id(), &path, target_line, bcol);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
     }
 }

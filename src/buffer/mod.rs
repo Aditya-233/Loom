@@ -551,6 +551,106 @@ impl TextBuffer {
         }
     }
 
+    pub fn delete_word_backward_at_cursors(&mut self) {
+        if self.read_only {
+            return;
+        }
+        self.cursors.normalize();
+        let cursors_before = self.cursors.cursors.clone();
+        let mut ops = Vec::new();
+        let mut new_cursors = cursors_before.clone();
+
+        for idx in (0..new_cursors.len()).rev() {
+            let c = new_cursors[idx];
+            let range = if let Some((s, e)) = c.selection() {
+                Some((s, e))
+            } else if c.pos > 0 {
+                let target = self.word_left(c.pos);
+                let s = if target == c.pos {
+                    self.prev_char_boundary(c.pos)
+                } else {
+                    target
+                };
+                Some((s, c.pos))
+            } else {
+                None
+            };
+            if let Some((s, e)) = range {
+                let removed = self.raw_delete(s, e);
+                let del_len = removed.len();
+                ops.push(EditOp::Delete {
+                    pos: s,
+                    text: removed,
+                });
+                new_cursors[idx] = Cursor::new(s);
+                for later in &mut new_cursors[idx + 1..] {
+                    later.pos = later.pos.saturating_sub(del_len);
+                    later.anchor = None;
+                }
+            }
+        }
+
+        if !ops.is_empty() {
+            self.cursors.cursors = new_cursors;
+            self.cursors.normalize();
+            self.undo.push(UndoEntry {
+                ops,
+                cursors_before,
+                cursors_after: self.cursors.cursors.clone(),
+            });
+        }
+    }
+
+    pub fn delete_word_forward_at_cursors(&mut self) {
+        if self.read_only {
+            return;
+        }
+        self.cursors.normalize();
+        let cursors_before = self.cursors.cursors.clone();
+        let mut ops = Vec::new();
+        let mut new_cursors = cursors_before.clone();
+
+        for idx in (0..new_cursors.len()).rev() {
+            let c = new_cursors[idx];
+            let range = if let Some((s, e)) = c.selection() {
+                Some((s, e))
+            } else if c.pos < self.byte_len() {
+                let target = self.word_right(c.pos);
+                let e = if target == c.pos {
+                    self.next_char_boundary(c.pos)
+                } else {
+                    target
+                };
+                Some((c.pos, e))
+            } else {
+                None
+            };
+            if let Some((s, e)) = range {
+                let removed = self.raw_delete(s, e);
+                let del_len = removed.len();
+                ops.push(EditOp::Delete {
+                    pos: s,
+                    text: removed,
+                });
+                new_cursors[idx] = Cursor::new(s);
+                for later in &mut new_cursors[idx + 1..] {
+                    later.pos = later.pos.saturating_sub(del_len);
+                    later.anchor = None;
+                }
+            }
+        }
+
+        if !ops.is_empty() {
+            self.cursors.cursors = new_cursors;
+            self.cursors.normalize();
+            self.undo.push(UndoEntry {
+                ops,
+                cursors_before,
+                cursors_after: self.cursors.cursors.clone(),
+            });
+        }
+    }
+
     pub fn delete_forward_at_cursors(&mut self) {
         if self.read_only {
             return;
@@ -959,6 +1059,22 @@ mod tests {
         assert!(!buf.is_dirty());
         assert!(buf.redo());
         assert_eq!(buf.full_text(), "hello loom world\nsecond line");
+    }
+
+    #[test]
+    fn word_delete_backward_and_forward() {
+        let mut buf = TextBuffer::from_string(1, "vector<int> alpha_beta".into());
+        let end = buf.byte_len();
+        buf.cursors.primary_mut().move_to(end, false);
+        buf.delete_word_backward_at_cursors();
+        assert_eq!(buf.full_text(), "vector<int> ");
+        buf.delete_word_backward_at_cursors();
+        assert_eq!(buf.full_text(), "vector<");
+        assert!(buf.undo());
+        assert_eq!(buf.full_text(), "vector<int> ");
+        buf.cursors.primary_mut().move_to(0, false);
+        buf.delete_word_forward_at_cursors();
+        assert_eq!(buf.full_text(), "int> ");
     }
 
     #[test]
