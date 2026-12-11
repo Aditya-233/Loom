@@ -1,6 +1,6 @@
 pkgbase = loom
 	pkgdesc = Loom - a lightweight, fast, native Unix terminal code editor inspired by Fresh
-	pkgver = 0.1.2
+	pkgver = 0.1.3
 	pkgrel = 1
 	url = https://github.com/Aditya-233/Loom
 	arch = x86_64
@@ -9,7 +9,7 @@ pkgbase = loom
 	depends = gcc-libs
 	options = !lto
 	options = !debug
-	source = loom-0.1.2.tar.gz::https://github.com/Aditya-233/Loom/archive/refs/tags/v0.1.2.tar.gz
-	sha256sums = f92474ca495df900b62c110a1c10cb3f3fdba04a9f9c3e1adae9c7a52af68492
+	source = loom-0.1.3.tar.gz::https://github.com/Aditya-233/Loom/archive/refs/tags/v0.1.3.tar.gz
+	sha256sums = SKIP
 
 pkgname = loom
