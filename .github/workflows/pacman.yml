@@ -97,7 +97,8 @@ jobs:
               # Update Pacman database
               cd /repo
               PKG_FILE=$(ls loom-[0-9]*.pkg.tar.zst | sort -V | tail -n 1)
-              repo-remove custom-loom.db.tar.gz loom loom-debug || true
+              repo-remove custom-loom.db.tar.gz loom || true
+              repo-remove custom-loom.db.tar.gz loom-debug || true
               repo-add -R custom-loom.db.tar.gz "${PKG_FILE}"
 
               rm -f custom-loom.db custom-loom.files
