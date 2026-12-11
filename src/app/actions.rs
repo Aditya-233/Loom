@@ -439,6 +439,13 @@ impl App {
             if self.focus == Focus::Terminal {
                 self.focus = Focus::Editor;
             }
+            if self
+                .status_message
+                .as_deref()
+                .map_or(false, |m| m.starts_with("Running task:"))
+            {
+                self.status_message = None;
+            }
         } else {
             if self.terminal.is_none() {
                 match EmbeddedTerminal::spawn(&self.cwd, 12, 80) {
@@ -487,6 +494,23 @@ impl App {
             OverlayMode::Find | OverlayMode::Replace => {
                 let q = pal.query.clone();
                 let use_regex = pal.use_regex;
+                let in_md = self.markdown_preview
+                    && crate::ui::markdown_preview::is_markdown_path(
+                        self.active_buffer_mut().path.as_deref(),
+                    );
+                if in_md {
+                    if q.is_empty() {
+                        self.md_preview_active_match = None;
+                        self.md_preview_jump_pending = false;
+                    } else {
+                        self.md_preview_active_match = Some(0);
+                        self.md_preview_jump_pending = true;
+                    }
+                    return;
+                }
+                if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
+                    pane.follow_cursor = true;
+                }
                 let matches = find_in_buffer(self.active_buffer_mut(), &q, use_regex);
                 self.search_matches = matches;
                 if self.search_matches.is_empty() {
@@ -510,6 +534,27 @@ impl App {
     }
 
     pub fn jump_search_match(&mut self, forward: bool) {
+        let in_md = self.markdown_preview
+            && crate::ui::markdown_preview::is_markdown_path(
+                self.active_buffer_mut().path.as_deref(),
+            );
+        if in_md {
+            let len = self.last_layout.md_preview_match_lines.len();
+            if len == 0 {
+                return;
+            }
+            let next = match self.md_preview_active_match {
+                Some(i) if forward => (i + 1) % len,
+                Some(i) => (i + len - 1) % len,
+                None => 0,
+            };
+            self.md_preview_active_match = Some(next);
+            self.md_preview_jump_pending = true;
+            return;
+        }
+        if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
+            pane.follow_cursor = true;
+        }
         if self.search_matches.is_empty() {
             return;
         }

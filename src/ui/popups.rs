@@ -272,7 +272,13 @@ fn build_styled_hover_lines(text: &str, max_width: usize, theme: &Theme) -> Vec<
     let mut out = Vec::new();
     let mut in_fence = false;
 
-    for raw in text.lines() {
+    let cleaned_text = text
+        .replace("&nbsp;", " ")
+        .replace(r"\_", "_")
+        .replace(r"\*", "*")
+        .replace(r"\[", "[")
+        .replace(r"\]", "]");
+    for raw in cleaned_text.lines() {
         let trimmed = raw.trim();
         if trimmed.starts_with("```") {
             in_fence = !in_fence;

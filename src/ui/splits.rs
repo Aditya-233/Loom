@@ -14,6 +14,7 @@ pub struct Pane {
     pub buffer_id: usize,
     pub scroll_line: usize,
     pub scroll_col: usize,
+    pub follow_cursor: bool,
 }
 
 impl Pane {
@@ -23,6 +24,7 @@ impl Pane {
             buffer_id,
             scroll_line: 0,
             scroll_col: 0,
+            follow_cursor: true,
         }
     }
 }

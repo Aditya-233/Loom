@@ -23,6 +23,7 @@ pub struct LayoutMetrics {
     pub hover_area: Option<Rect>,
     pub hover_max_scroll: usize,
     pub md_preview_max_scroll: usize,
+    pub md_preview_match_lines: Vec<usize>,
 }
 
 pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
@@ -110,18 +111,55 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
             let b = app.active_buffer_mut();
             (b.display_name(), b.full_text())
         };
-        let max_scroll = markdown_preview::render_markdown_preview(
+        let find_q: Option<String> = app.palette.as_ref().and_then(|p| {
+            if matches!(
+                p.mode,
+                crate::ui::palette::OverlayMode::Find | crate::ui::palette::OverlayMode::Replace
+            ) && !p.query.is_empty()
+            {
+                Some(p.query.clone())
+            } else {
+                None
+            }
+        });
+        let res = markdown_preview::render_markdown_preview(
             &title_name,
             &md_text,
             app.md_preview_scroll,
+            find_q.as_deref(),
+            app.md_preview_active_match,
             editor_area,
             buf,
             &app.theme,
             &mut app.syntax,
         );
-        metrics.md_preview_max_scroll = max_scroll;
-        if app.md_preview_scroll > max_scroll {
-            app.md_preview_scroll = max_scroll;
+        metrics.md_preview_max_scroll = res.max_scroll;
+        metrics.md_preview_match_lines = res.match_lines;
+        if app.md_preview_jump_pending {
+            app.md_preview_jump_pending = false;
+            if let Some(m_idx) = app.md_preview_active_match {
+                if let Some(&target_line) = metrics.md_preview_match_lines.get(m_idx) {
+                    let target_scroll = target_line.saturating_sub(3).min(res.max_scroll);
+                    if target_scroll != app.md_preview_scroll {
+                        app.md_preview_scroll = target_scroll;
+                        // Re-render at scrolled position so highlight is immediately visible
+                        let _ = markdown_preview::render_markdown_preview(
+                            &title_name,
+                            &md_text,
+                            app.md_preview_scroll,
+                            find_q.as_deref(),
+                            app.md_preview_active_match,
+                            editor_area,
+                            buf,
+                            &app.theme,
+                            &mut app.syntax,
+                        );
+                    }
+                }
+            }
+        }
+        if app.md_preview_scroll > res.max_scroll {
+            app.md_preview_scroll = res.max_scroll;
         }
     } else {
     for (pane_id, rect) in pane_rects {
@@ -221,7 +259,12 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
         }
     }
     if let Some(ref palette) = app.palette {
-        palette.render(screen, buf, &app.theme, &app.cwd, app.search_matches.len());
+        let match_cnt = if active_is_md {
+            metrics.md_preview_match_lines.len()
+        } else {
+            app.search_matches.len()
+        };
+        palette.render(screen, buf, &app.theme, &app.cwd, match_cnt);
     }
 
     // Position the real terminal hardware cursor so the user's terminal cursor style

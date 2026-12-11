@@ -78,6 +78,8 @@ pub struct App {
     pub hovering_term_border: bool,
     pub markdown_preview: bool,
     pub md_preview_scroll: usize,
+    pub md_preview_active_match: Option<usize>,
+    pub md_preview_jump_pending: bool,
     pub pending_save_after_format: Option<(usize, PathBuf, Instant)>,
     pub last_recovery: Instant,
     pub file_launch: bool,
@@ -149,6 +151,8 @@ impl App {
             hovering_term_border: false,
             markdown_preview: false,
             md_preview_scroll: 0,
+            md_preview_active_match: None,
+            md_preview_jump_pending: false,
             pending_save_after_format: None,
             last_recovery: Instant::now(),
             file_launch,
@@ -491,6 +495,13 @@ impl App {
                 self.terminal_open = false;
                 if self.focus == Focus::Terminal {
                     self.focus = Focus::Editor;
+                }
+                if self
+                    .status_message
+                    .as_deref()
+                    .map_or(false, |m| m.starts_with("Running task:"))
+                {
+                    self.status_message = None;
                 }
                 changed = true;
             } else if term.take_dirty() {

@@ -165,6 +165,13 @@ impl App {
                 self.terminal = None;
                 self.terminal_open = false;
                 self.focus = Focus::Editor;
+                if self
+                    .status_message
+                    .as_deref()
+                    .map_or(false, |m| m.starts_with("Running task:"))
+                {
+                    self.status_message = None;
+                }
                 return;
             }
             if alt && key.code == KeyCode::Up {
@@ -259,6 +266,11 @@ impl App {
             }
         }
 
+        // Any keyboard action in the editor re-enables cursor-following scroll
+        if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
+            pane.follow_cursor = true;
+        }
+
         // 5. Editor CUA / VS Code keybindings
         match key.code {
             KeyCode::Char('s') if ctrl => self.save_active_buffer(),
@@ -294,11 +306,25 @@ impl App {
                 self.terminal = None;
                 self.terminal_open = false;
                 self.focus = Focus::Editor;
+                if self
+                    .status_message
+                    .as_deref()
+                    .map_or(false, |m| m.starts_with("Running task:"))
+                {
+                    self.status_message = None;
+                }
             }
             KeyCode::Char('d') if ctrl && shift => {
                 self.terminal = None;
                 self.terminal_open = false;
                 self.focus = Focus::Editor;
+                if self
+                    .status_message
+                    .as_deref()
+                    .map_or(false, |m| m.starts_with("Running task:"))
+                {
+                    self.status_message = None;
+                }
             }
             KeyCode::Char('d') if ctrl => {
                 self.active_buffer_mut().select_next_occurrence();
@@ -424,6 +450,8 @@ impl App {
                 if matches!(mode, OverlayMode::Find | OverlayMode::Replace) {
                     self.search_matches.clear();
                     self.active_match_idx = None;
+                    self.md_preview_active_match = None;
+                    self.md_preview_jump_pending = false;
                 }
             }
             KeyCode::Up => {
@@ -629,6 +657,9 @@ impl App {
                         return true;
                     }
                     if rect_contains(pinfo.text_area, mx, my) {
+                        if let Some(pane) = self.splits.find_pane_mut(pinfo.pane_id) {
+                            pane.follow_cursor = true;
+                        }
                         self.place_cursor_from_mouse(pinfo.pane_id, pinfo.text_area, mx, my, false);
                         self.dragging_selection = true;
                         return true;
@@ -686,6 +717,7 @@ impl App {
                 {
                     self.md_preview_scroll = self.md_preview_scroll.saturating_sub(3);
                 } else if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
+                    pane.follow_cursor = false;
                     pane.scroll_line = pane.scroll_line.saturating_sub(3);
                 }
             }
@@ -719,6 +751,7 @@ impl App {
                 } else {
                     let max_line = self.active_buffer_mut().line_count().saturating_sub(1);
                     if let Some(pane) = self.splits.find_pane_mut(self.active_pane) {
+                        pane.follow_cursor = false;
                         pane.scroll_line = (pane.scroll_line + 3).min(max_line);
                     }
                 }

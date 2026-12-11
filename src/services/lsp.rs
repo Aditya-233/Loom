@@ -764,11 +764,20 @@ fn handle_incoming_rpc(
                     arr.iter()
                         .map(|it| {
                             let section = it.get("section").and_then(|v| v.as_str()).unwrap_or("");
-                            if let Some(py) = python_venv {
+                            if server_name == "pyright-langserver" {
+                                let analysis = json!({ "useLibraryCodeForTypes": true });
                                 if section == "python" {
-                                    return json!({ "pythonPath": py });
+                                    if let Some(py) = python_venv {
+                                        return json!({ "pythonPath": py, "analysis": analysis });
+                                    }
+                                    return json!({ "analysis": analysis });
+                                } else if section == "python.analysis" {
+                                    return analysis;
                                 } else if section.is_empty() {
-                                    return json!({ "python": { "pythonPath": py } });
+                                    if let Some(py) = python_venv {
+                                        return json!({ "python": { "pythonPath": py, "analysis": analysis } });
+                                    }
+                                    return json!({ "python": { "analysis": analysis } });
                                 }
                             }
                             json!({})
@@ -993,10 +1002,12 @@ pub fn decode_semantic_tokens(data: &[u32], legend: &[String]) -> Vec<SemanticTo
 fn extract_hover_text(val: &Value) -> Option<String> {
     let contents = val.get("contents")?;
     if let Some(s) = contents.as_str() {
-        return Some(s.to_string());
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
     if let Some(s) = contents.get("value").and_then(|v| v.as_str()) {
-        return Some(s.to_string());
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
     if let Some(arr) = contents.as_array() {
         let joined: Vec<String> = arr
@@ -1006,6 +1017,7 @@ fn extract_hover_text(val: &Value) -> Option<String> {
                     .map(String::from)
                     .or_else(|| item.get("value").and_then(|v| v.as_str()).map(String::from))
             })
+            .filter(|s| !s.trim().is_empty())
             .collect();
         if !joined.is_empty() {
             return Some(joined.join("\n"));

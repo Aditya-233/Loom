@@ -142,7 +142,7 @@ pub fn render_editor_pane(area: Rect, out: &mut Buffer, ctx: PaneRenderCtx<'_>) 
     let primary_pos = ctx.buffer.cursors.primary().pos;
     let (primary_line, primary_byte_col) = ctx.buffer.byte_to_line_col(primary_pos);
     let vis_rows = text_area.height as usize;
-    if ctx.focused {
+    if ctx.focused && ctx.pane.follow_cursor {
         if vis_rows > 0 {
             if primary_line < ctx.pane.scroll_line {
                 ctx.pane.scroll_line = primary_line;
