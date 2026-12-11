@@ -346,10 +346,8 @@ impl App {
                 }
             }
         }
-        if task.reveal.as_deref() != Some("never") {
-            self.terminal_open = true;
-            self.focus = Focus::Terminal;
-        }
+        self.terminal_open = true;
+        self.focus = Focus::Terminal;
         if let Some(ref mut term) = self.terminal {
             term.send_line(&cmd_line);
         }

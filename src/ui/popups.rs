@@ -4,7 +4,7 @@ use crate::theme::Theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear, Widget};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Widget};
 
 pub struct CompletionPopup {
     pub items: Vec<CompletionItem>,
@@ -458,22 +458,55 @@ pub fn render_terminal_pane(
     buf: &mut Buffer,
     theme: &Theme,
     focused: bool,
+    resizing: bool,
+    hovering_border: bool,
+    height_pct: u16,
 ) {
     if area.width < 4 || area.height < 3 {
         return;
     }
+    let scroll_tag = if term.scrollback > 0 {
+        format!(" [scroll +{}]", term.scrollback)
+    } else {
+        String::new()
+    };
+    let (title, border_type, border_style) = if resizing {
+        (
+            format!(" ══ Resizing Terminal ({}%) — release to set ══ ", height_pct),
+            BorderType::Double,
+            Style::default()
+                .fg(theme.diag_warning)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if hovering_border {
+        (
+            format!(" ── Drag to resize Terminal ({}%) ── ", height_pct),
+            BorderType::Thick,
+            Style::default()
+                .fg(theme.status_accent)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if focused {
+        (
+            format!(
+                " Terminal{} (drag top border / Alt+↑↓ resize · Ctrl+Shift+D close) ",
+                scroll_tag
+            ),
+            BorderType::Plain,
+            Style::default().fg(theme.border_active),
+        )
+    } else {
+        (
+            format!(" Terminal{} (click to focus · drag top border to resize) ", scroll_tag),
+            BorderType::Plain,
+            Style::default().fg(theme.border),
+        )
+    };
     let block = Block::default()
-        .title(if focused {
-            " Terminal (drag top border or Alt+↑/↓ to resize · Ctrl+` to hide) "
-        } else {
-            " Terminal (drag top border or Alt+↑/↓ to resize · click to focus) "
-        })
+        .title(title)
         .borders(Borders::TOP)
-        .border_style(Style::default().fg(if focused {
-            theme.border_active
-        } else {
-            theme.border
-        }))
+        .border_type(border_type)
+        .border_style(border_style)
         .style(Style::default().bg(theme.bg).fg(theme.fg));
     let inner = block.inner(area);
     block.render(area, buf);

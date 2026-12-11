@@ -10,10 +10,6 @@ pub struct TaskConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,
-    #[serde(default)]
-    pub reveal: Option<String>,
-    #[serde(default)]
-    pub keybinding: Option<String>,
 }
 
 /// Strip `//` comments, `/* ... */` comments, and trailing commas before `]` / `}`
@@ -112,11 +108,9 @@ pub fn sanitize_jsonc(input: &str) -> String {
 pub fn default_tasks() -> Vec<TaskConfig> {
     vec![TaskConfig {
         label: "Code Runner".into(),
-        command: r#"file="$ZED_FILENAME"; base="${file%.*}"; ext="${file##*.}"; case "$ext" in cpp) clear && g++ -Wall -Wextra -Wshadow -O2 "$file" -o "$base" && time "./$base" ;; c) clear && gcc -Wall -Wextra -O2 "$file" -o "$base" && time "./$base" ;; py) clear && python3 -u "$file" ;; js) clear && node "$file" ;; *) echo "Unsupported file type: $ext" ;; esac"#.into(),
+        command: r#"file="$LOOM_FILENAME"; base="${file%.*}"; ext="${file##*.}"; case "$ext" in cpp) clear && g++ -Wall -Wextra -Wshadow -O2 "$file" -o "$base" && time "./$base" ;; c) clear && gcc -Wall -Wextra -O2 "$file" -o "$base" && time "./$base" ;; py) clear && python3 -u "$file" ;; js) clear && node "$file" ;; *) echo "Unsupported file type: $ext" ;; esac"#.into(),
         args: Vec::new(),
-        cwd: Some("$ZED_DIRNAME".into()),
-        reveal: Some("always".into()),
-        keybinding: Some("ctrl+shift+f12".into()),
+        cwd: None,
     }]
 }
 
@@ -130,21 +124,15 @@ fn config_base_dir() -> PathBuf {
     PathBuf::from(home).join(".config")
 }
 
-/// Load tasks from `~/.config/loom/tasks.json`, falling back to `~/.config/zed/tasks.json`,
-/// and finally the built-in default Code Runner task.
+/// Load minimal tasks (`label` + `command`) from `~/.config/loom/tasks.json`,
+/// falling back to the built-in Code Runner task if not present.
 pub fn load_tasks() -> Vec<TaskConfig> {
-    let base = config_base_dir();
-    let candidates = [
-        base.join("loom").join("tasks.json"),
-        base.join("zed").join("tasks.json"),
-    ];
-    for path in &candidates {
-        if let Ok(raw) = fs::read_to_string(path) {
-            let clean = sanitize_jsonc(&raw);
-            if let Ok(tasks) = serde_json::from_str::<Vec<TaskConfig>>(&clean) {
-                if !tasks.is_empty() {
-                    return tasks;
-                }
+    let path = config_base_dir().join("loom").join("tasks.json");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let clean = sanitize_jsonc(&raw);
+        if let Ok(tasks) = serde_json::from_str::<Vec<TaskConfig>>(&clean) {
+            if !tasks.is_empty() {
+                return tasks;
             }
         }
     }
@@ -189,15 +177,16 @@ pub fn build_task_shell_line(
         r = shell_escape(&root_str),
     );
 
-    if let Some(ref cwd_expr) = task.cwd {
-        let expanded = cwd_expr
+    let effective_cwd = match task.cwd.as_deref() {
+        Some(expr) => expr
             .replace("$ZED_DIRNAME", &dirname)
             .replace("$LOOM_DIRNAME", &dirname)
             .replace("$ZED_WORKTREE_ROOT", &root_str)
-            .replace("$LOOM_WORKTREE_ROOT", &root_str);
-        if !expanded.is_empty() {
-            cmd.push_str(&format!("cd {} && ", shell_escape(&expanded)));
-        }
+            .replace("$LOOM_WORKTREE_ROOT", &root_str),
+        None => dirname.clone(),
+    };
+    if !effective_cwd.is_empty() {
+        cmd.push_str(&format!("cd {} && ", shell_escape(&effective_cwd)));
     }
 
     cmd.push_str(&task.command);
@@ -217,13 +206,7 @@ mod tests {
         let raw = r#"[
             {
                 "label": "Code Runner",
-                "command": "file=\"$ZED_FILENAME\"; echo \"$file\"",
-                "cwd": "$ZED_DIRNAME",
-                "use_new_terminal": false,
-                "allow_concurrent_runs": false,
-                "reveal": "always",
-                "shell": "system",
-                "show_summary": true,
+                "command": "file=\"$LOOM_FILENAME\"; echo \"$file\"",
             },
         ]"#;
         let clean = sanitize_jsonc(raw);

@@ -106,12 +106,15 @@ fn run_loop(
 
         if event::poll(Duration::from_millis(16))? {
             let ev = event::read()?;
-            app.handle_event(ev);
-            needs_redraw = true;
+            if app.handle_event(ev) {
+                needs_redraw = true;
+            }
             // Coalesce any immediately queued input events before next draw
             while event::poll(Duration::ZERO)? {
                 let ev = event::read()?;
-                app.handle_event(ev);
+                if app.handle_event(ev) {
+                    needs_redraw = true;
+                }
                 if app.should_quit {
                     break;
                 }

@@ -165,7 +165,7 @@ pub fn render_app(frame: &mut Frame, app: &mut App) -> LayoutMetrics {
 
     // Embedded terminal pane
     if let (Some(ta), Some(ref mut term)) = (term_area, app.terminal.as_mut()) {
-        render_terminal_pane(term, ta, buf, &app.theme, app.focus == Focus::Terminal);
+        render_terminal_pane(term, ta, buf, &app.theme, app.focus == Focus::Terminal, app.resizing_terminal, app.hovering_term_border, app.config.terminal_height_pct);
     }
 
     // Status bar

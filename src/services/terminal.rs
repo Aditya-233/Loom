@@ -12,6 +12,7 @@ pub struct EmbeddedTerminal {
     writer: Box<dyn Write + Send>,
     pub rows: u16,
     pub cols: u16,
+    pub scrollback: usize,
     dirty: Arc<AtomicBool>,
 }
 
@@ -74,6 +75,7 @@ impl EmbeddedTerminal {
             writer,
             rows,
             cols,
+            scrollback: 0,
             dirty,
         })
     }
@@ -102,7 +104,34 @@ impl EmbeddedTerminal {
         self.dirty.swap(false, Ordering::Relaxed)
     }
 
+
+    pub fn scroll_up(&mut self, lines: usize) {
+        if let Ok(mut p) = self.parser.lock() {
+            let target = self.scrollback.saturating_add(lines);
+            p.screen_mut().set_scrollback(target);
+            self.scrollback = p.screen().scrollback();
+        }
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        if let Ok(mut p) = self.parser.lock() {
+            let target = self.scrollback.saturating_sub(lines);
+            p.screen_mut().set_scrollback(target);
+            self.scrollback = p.screen().scrollback();
+        }
+    }
+
+    pub fn reset_scrollback(&mut self) {
+        if self.scrollback > 0 {
+            if let Ok(mut p) = self.parser.lock() {
+                p.screen_mut().set_scrollback(0);
+            }
+            self.scrollback = 0;
+        }
+    }
+
     pub fn send_line(&mut self, line: &str) {
+        self.reset_scrollback();
         let _ = self.writer.write_all(line.as_bytes());
         let _ = self.writer.write_all(b"
 ");
@@ -110,6 +139,7 @@ impl EmbeddedTerminal {
     }
 
     pub fn send_key(&mut self, key: KeyEvent) {
+        self.reset_scrollback();
         let bytes: Vec<u8> = match key.code {
             KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let lower = c.to_ascii_lowercase() as u8;

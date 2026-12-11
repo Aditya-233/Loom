@@ -9,9 +9,15 @@ use crossterm::event::{
 use std::time::{Duration, Instant};
 
 impl App {
-    pub fn handle_event(&mut self, event: Event) {
+    /// Returns `true` if the event mutated visible state and requires a redraw.
+    /// Pure mouse-move events in empty space return `false` so the terminal's
+    /// native blinking cursor is never interrupted.
+    pub fn handle_event(&mut self, event: Event) -> bool {
         match event {
-            Event::Key(key) => self.handle_key(key),
+            Event::Key(key) => {
+                self.handle_key(key);
+                true
+            }
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => {
                 self.hover_text = None;
@@ -26,8 +32,10 @@ impl App {
                     self.active_buffer_mut().insert_text_at_cursors(&text);
                     self.notify_active_buffer_changed();
                 }
+                true
             }
-            _ => {}
+            Event::Resize(_, _) => true,
+            _ => false,
         }
     }
 
@@ -141,6 +149,13 @@ impl App {
                 self.focus = Focus::Editor;
                 return;
             }
+            if (ctrl && shift && key.code == KeyCode::Char('d'))
+                || (ctrl && key.code == KeyCode::Char('D'))
+            {
+                self.terminal_open = false;
+                self.focus = Focus::Editor;
+                return;
+            }
             if alt && key.code == KeyCode::Up {
                 self.adjust_terminal_height(5);
                 return;
@@ -211,6 +226,14 @@ impl App {
                 self.palette = Some(PaletteState::find(true));
             }
             KeyCode::Char('g') if ctrl => self.open_quick_open(":"),
+            KeyCode::Char('D') if ctrl => {
+                self.terminal_open = false;
+                self.focus = Focus::Editor;
+            }
+            KeyCode::Char('d') if ctrl && shift => {
+                self.terminal_open = false;
+                self.focus = Focus::Editor;
+            }
             KeyCode::Char('d') if ctrl => {
                 self.active_buffer_mut().select_next_occurrence();
             }
@@ -429,13 +452,21 @@ impl App {
         }
     }
 
-    fn handle_mouse(&mut self, mouse: MouseEvent) {
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let mut changed = false;
         let mx = mouse.column;
         let my = mouse.row;
         let layout = self.last_layout.clone();
 
         match mouse.kind {
             MouseEventKind::Moved => {
+                let on_term_border = layout
+                    .terminal_area
+                    .map_or(false, |ta| my == ta.y && mx >= ta.x && mx < ta.x + ta.width);
+                if self.hovering_term_border != on_term_border {
+                    self.hovering_term_border = on_term_border;
+                    changed = true;
+                }
                 let over_hover_popup = self.hover_text.is_some()
                     && layout
                         .hover_area
@@ -450,6 +481,7 @@ impl App {
                         self.hover_text = None;
                         self.hover_anchor_screen = None;
                         self.hover_scroll = 0;
+                        changed = true;
                     }
                 }
                 // Don't start a new hover dwell while pointer is reading/scrolling inside current popup
@@ -473,12 +505,13 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                changed = true;
                 if self.hover_text.is_some()
                     && layout
                         .hover_area
                         .map_or(false, |r| rect_contains(r, mx, my))
                 {
-                    return;
+                    return true;
                 }
                 self.hover_text = None;
                 self.hover_anchor_screen = None;
@@ -495,17 +528,17 @@ impl App {
                                 self.focus = Focus::Editor;
                             }
                         }
-                        return;
+                        return true;
                     }
                 }
                 if let Some(ta) = layout.terminal_area {
                     if my == ta.y && mx >= ta.x && mx < ta.x + ta.width {
                         self.resizing_terminal = true;
-                        return;
+                        return true;
                     }
                     if rect_contains(ta, mx, my) {
                         self.focus = Focus::Terminal;
-                        return;
+                        return true;
                     }
                 }
                 for pinfo in &layout.panes {
@@ -523,19 +556,20 @@ impl App {
                                 {
                                     pane.buffer_id = hit.buffer_id;
                                 }
-                                return;
+                                return true;
                             }
                         }
-                        return;
+                        return true;
                     }
                     if rect_contains(pinfo.text_area, mx, my) {
                         self.place_cursor_from_mouse(pinfo.pane_id, pinfo.text_area, mx, my, false);
                         self.dragging_selection = true;
-                        return;
+                        return true;
                     }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.resizing_terminal => {
+                changed = true;
                 let main = layout.main_area;
                 if main.height > 8 {
                     let bottom = main.y + main.height;
@@ -545,6 +579,7 @@ impl App {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging_selection => {
+                changed = true;
                 if let Some(pinfo) = layout.panes.iter().find(|p| p.pane_id == self.active_pane) {
                     if rect_contains(pinfo.text_area, mx, my) {
                         self.place_cursor_from_mouse(pinfo.pane_id, pinfo.text_area, mx, my, true);
@@ -552,17 +587,27 @@ impl App {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.dragging_selection || self.resizing_terminal {
+                    changed = true;
+                }
                 self.dragging_selection = false;
                 self.resizing_terminal = false;
             }
             MouseEventKind::ScrollUp => {
+                changed = true;
+                if layout.terminal_area.map_or(false, |ta| rect_contains(ta, mx, my)) {
+                    if let Some(ref mut term) = self.terminal {
+                        term.scroll_up(3);
+                    }
+                    return true;
+                }
                 if self.hover_text.is_some()
                     && layout
                         .hover_area
                         .map_or(false, |r| rect_contains(r, mx, my))
                 {
                     self.hover_scroll = self.hover_scroll.saturating_sub(3);
-                    return;
+                    return true;
                 }
                 self.hover_text = None;
                 self.hover_anchor_screen = None;
@@ -572,6 +617,13 @@ impl App {
                 }
             }
             MouseEventKind::ScrollDown => {
+                changed = true;
+                if layout.terminal_area.map_or(false, |ta| rect_contains(ta, mx, my)) {
+                    if let Some(ref mut term) = self.terminal {
+                        term.scroll_down(3);
+                    }
+                    return true;
+                }
                 if self.hover_text.is_some()
                     && layout
                         .hover_area
@@ -579,7 +631,7 @@ impl App {
                 {
                     self.hover_scroll =
                         (self.hover_scroll + 3).min(layout.hover_max_scroll);
-                    return;
+                    return true;
                 }
                 self.hover_text = None;
                 self.hover_anchor_screen = None;
@@ -591,6 +643,7 @@ impl App {
             }
             _ => {}
         }
+        changed
     }
 
     fn place_cursor_from_mouse(
